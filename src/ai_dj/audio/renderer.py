@@ -530,7 +530,7 @@ def render_transition(
     if spec.inject_beat_shift_ms == 0.0:
         ov_a_m = _to_mono(ov_a_for_lock)
         ov_b_lock_src = (
-            normalize_lufs(base_b[:, :ov_n], sr, spec.target_lufs)
+            normalize_lufs(base_b, sr, spec.target_lufs)[:, :ov_n]
             if spec.normalize_segments
             else base_b[:, :ov_n]
         )
