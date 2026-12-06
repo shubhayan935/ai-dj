@@ -553,8 +553,9 @@ def _cdj_move_craft_score(
         plan.dsl_program is not None and plan.dsl_program.deck_a.loop is not None
     )
     used_tease_b = plan.dsl_program is not None and plan.dsl_program.deck_b.loop is not None
-    used_fx = plan.exit_fx != "none" or (
-        plan.dsl_program is not None and len(plan.dsl_program.fx) > 0
+    used_fx = (
+        (plan.transition_style == "stem_strip_blend" and plan.exit_fx != "none")
+        or (plan.dsl_program is not None and len(plan.dsl_program.fx) > 0)
     )
 
     if a_voc >= 0.18 and b_voc < 0.18:
