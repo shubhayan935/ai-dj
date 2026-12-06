@@ -510,60 +510,96 @@ def _cdj_move_craft_score(
     plan: CreativeMixPlan,
     cam_dist: int,
 ) -> float:
-    """Reward phrase-downbeat landing and audio-appropriate CDJ moves (loops, holds, exit FX)."""
-    # 1. Phrase landing: does cue_in + overlap land on a real Track B phrase boundary?
+    """Audio-conditional CDJ move + song-arc reward (prevents loop mode collapse)."""
+    # 1. Song-arc & phrase-landing score
+    sec_a = _section_at_beat(deck_a, plan.cue_out_beat_prev)
+    sec_b = _section_at_beat(deck_b, plan.cue_in_beat_next)
+
+    # Penalize cold-entering directly on a mid-song drop (kills buildup/hype)
+    arc_b_score = 1.0
+    if sec_b is not None and sec_b.label == "drop" and sec_b.start_beat > 0:
+        # Only acceptable if deliberate quick_cut drop-swap
+        arc_b_score = 0.70 if plan.transition_style == "quick_cut" else 0.20
+    elif sec_b is not None and sec_b.label in ("intro", "build", "breakdown", "groove"):
+        arc_b_score = 1.0
+
+    # Reward letting Track A's first full drop play out before exiting
+    arc_a_score = 0.85
+    drops_a = [s for s in deck_a.sections if s.label == "drop"]
+    if drops_a:
+        first_drop_end = drops_a[0].end_beat
+        if plan.cue_out_beat_prev >= first_drop_end:
+            arc_a_score = 1.0
+        else:
+            arc_a_score = 0.30
+
     landing_beat = plan.cue_in_beat_next + plan.overlap_beats
-    landing_score = 0.35
+    landing_score = 0.40
     if deck_b.sections:
         for sec in deck_b.sections:
             if abs(landing_beat - sec.start_beat) <= 1:
-                landing_score = 1.0 if sec.label in ("drop", "groove") else 0.75
+                landing_score = 1.0 if sec.label in ("drop", "groove", "build") else 0.75
                 break
     elif landing_beat % 16 == 0:
         landing_score = 0.75
 
-    # 2. Audio-aware CDJ move selection (all moves first-class: drum morph, loop+echo, vocal hold)
-    sec_a = _section_at_beat(deck_a, plan.cue_out_beat_prev)
-    sec_b = _section_at_beat(deck_b, plan.cue_in_beat_next)
+    arc_total = 0.40 * arc_b_score + 0.30 * arc_a_score + 0.30 * landing_score
+
+    # 2. Strictly audio-conditional move selection (no single preset wins on every pair)
     a_voc = sec_a.vocal_ratio if sec_a is not None else deck_a.vocal_ratio
     b_voc = sec_b.vocal_ratio if sec_b is not None else deck_b.vocal_ratio
-    used_loop = plan.loop_a_beats in (4, 8, 16)
-    used_fx = plan.exit_fx != "none"
-    used_dsl = plan.dsl_program is not None
+    bpm_gap = abs(deck_a.bpm - deck_b.bpm) / max(deck_a.bpm, 1.0)
+    used_loop_a = plan.loop_a_beats in (4, 8, 16) or (
+        plan.dsl_program is not None and plan.dsl_program.deck_a.loop is not None
+    )
+    used_tease_b = plan.dsl_program is not None and plan.dsl_program.deck_b.loop is not None
+    used_fx = plan.exit_fx != "none" or (
+        plan.dsl_program is not None and len(plan.dsl_program.fx) > 0
+    )
 
-    if used_dsl:
-        move_score = 0.95
-    elif a_voc >= 0.20 and b_voc < 0.20:
-        # Vocal over instrumental entry -> reward vocal hold + echo-out
-        if plan.hold_a_stem == "vocals" and used_fx:
+    if a_voc >= 0.18 and b_voc < 0.18:
+        # Vocal A over instrumental B -> vocal hold / acapella bridge (NO loop clutter)
+        if plan.hold_a_stem == "vocals" and not used_loop_a:
+            move_score = 1.0 if used_fx else 0.90
+        elif used_tease_b:
+            move_score = 0.90
+        elif used_loop_a:
+            move_score = 0.50
+        else:
+            move_score = 0.70
+    elif cam_dist >= 3 or bpm_gap > 0.045:
+        # Clashing keys or large BPM gap -> short drop-swap / quick_cut or clean echo-out
+        if plan.transition_style == "quick_cut" and plan.overlap_beats <= 16:
             move_score = 1.0
-        elif plan.hold_a_stem == "vocals" or used_fx:
-            move_score = 0.80
+        elif used_fx and plan.overlap_beats <= 24:
+            move_score = 0.90
+        elif used_loop_a and plan.overlap_beats >= 32:
+            move_score = 0.45
         else:
             move_score = 0.55
-    elif cam_dist >= 3:
-        # Distant keys -> reward loop + HPF/echo-out OR clean drum-bridge separation
-        clean_bridge = (
-            plan.harmony_strip_a_end_frac is not None
-            and plan.harmony_entry_b_start_frac is not None
-            and plan.harmony_strip_a_end_frac <= plan.harmony_entry_b_start_frac
-        )
-        if (used_loop and used_fx) or (clean_bridge and used_fx):
+    elif cam_dist <= 1 and bpm_gap <= 0.03:
+        # Tight harmonic + BPM match -> straight 3-band drum morph OR extended Deck B tease
+        if used_tease_b and plan.overlap_beats >= 40:
             move_score = 1.0
-        elif used_loop or clean_bridge or used_fx:
-            move_score = 0.80
+        elif plan.transition_style in ("stem_strip_blend", "bass_swap", "long_blend") and not used_loop_a and not used_fx:
+            move_score = 1.0
+        elif not used_loop_a:
+            move_score = 0.85
         else:
-            move_score = 0.45
+            # Penalize unnecessary Deck A looping when tracks already blend harmonically
+            move_score = 0.55
     else:
-        # Compatible keys -> progressive drum morph, loop+FX, or hold all work great
-        if plan.transition_style == "stem_strip_blend" and (used_loop or used_fx):
+        # Moderate key shift (cam_dist == 2) -> loop+tighten+FX, filter sweep, or tease all fit well
+        if used_loop_a and used_fx:
             move_score = 1.0
+        elif used_tease_b or plan.transition_style == "filter_sweep":
+            move_score = 0.95
         elif plan.transition_style == "stem_strip_blend":
             move_score = 0.85
         else:
-            move_score = 0.65
+            move_score = 0.70
 
-    return 0.50 * landing_score + 0.50 * move_score
+    return 0.50 * arc_total + 0.50 * move_score
 
 
 def score_creative_plan(

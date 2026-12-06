@@ -51,6 +51,7 @@ class RenderSpec(BaseModel):
     dsl_program: CDJProgram | None = None
     context_beats: int = Field(default=16, ge=4, le=32)
     target_lufs: float = -14.0
+    normalize_segments: bool = True
     # Defect-injection hooks (used by the Defect Gym; always 0 / True in normal rendering)
     inject_beat_shift_ms: float = 0.0
     enable_bass_swap: bool = True
@@ -314,14 +315,15 @@ def _phase_align_shift_samples(
             return None
         sos = butter(4, min(160.0 / (0.5 * sr), 0.9), btype="lowpass", output="sos")
         low = sosfiltfilt(sos, sig.astype(np.float64)).astype(np.float32)
-        return low if float(np.sqrt(np.mean(low**2))) >= 1e-4 else None
+        return low if float(np.sqrt(np.mean(low**2))) >= 0.012 else None
 
     low_a = _lowpass_kick(ov_a_mono)
     low_b = _lowpass_kick(ov_b_mono)
-    if low_a is not None and low_b is not None:
-        ka, kb = low_a, low_b
-    else:
-        ka, kb = ov_a_mono, ov_b_mono
+    if low_a is None or low_b is None:
+        # Kick-less vocal/breakdown intro or outro: trust MIR beat grid instead of
+        # locking Track A's kicks to Track B's offbeat vocal/hat transients.
+        return 0
+    ka, kb = low_a, low_b
 
     # When the overlap is long (>8s), lock onto the strongest joint kick-energy 6s window
     # so quiet intros/breakdowns at one end do not bias the kick alignment.
@@ -357,6 +359,7 @@ def _phase_align_shift_samples(
     max_lag = max(2, int(round(half_beat_sec * sr / hop)))
     best_lag = 0
     best_score = -1e9
+    best_raw_corr = 0.0
     for lag in range(-max_lag, max_lag + 1):
         if lag >= 0:
             corr = float(np.dot(a[lag:], b[: n - lag]))
@@ -368,6 +371,11 @@ def _phase_align_shift_samples(
         if score > best_score:
             best_score = score
             best_lag = lag
+            best_raw_corr = corr
+    norm_corr = best_raw_corr / denom
+    # Both decks already passed the <160 Hz kick-energy check; only reject near-zero noise correlation.
+    if norm_corr < 0.12:
+        return 0
     # Positive lag means A peaks occur `lag` frames after B -> delay B by +lag * hop
     return int(best_lag * hop)
 
@@ -459,7 +467,8 @@ def render_transition(
     offset_a = pre_n - (a_cue_sample - a_start)
     avail_a = min(src_a.shape[1], seg_a_full.shape[1] - offset_a)
     seg_a_full[:, offset_a : offset_a + avail_a] = src_a[:, :avail_a]
-    seg_a_full = normalize_lufs(seg_a_full, sr, spec.target_lufs)
+    if spec.normalize_segments:
+        seg_a_full = normalize_lufs(seg_a_full, sr, spec.target_lufs)
 
     # Keep an un-tightened copy of Deck A's overlap for kick phase-lock so we lock to the
     # exact kicks that play (including any loop) without loop-tightening rolls biasing alignment.
@@ -525,7 +534,8 @@ def render_transition(
     inject_samples = int(round((spec.inject_beat_shift_ms / 1000.0) * sr))
     total_shift = -lead_in_stretched + phase_corr_samples + inject_samples
     seg_b_full = _shift_signal(stretched_b, total_shift, ov_n + post_n)
-    seg_b_full = normalize_lufs(seg_b_full, sr, spec.target_lufs)
+    if spec.normalize_segments:
+        seg_b_full = normalize_lufs(seg_b_full, sr, spec.target_lufs)
 
     # Split overlap segments into 3 zero-phase EQ bands
     ov_a = seg_a_full[:, pre_n : pre_n + ov_n]
