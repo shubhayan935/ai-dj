@@ -515,12 +515,16 @@ def _cdj_move_craft_score(
     sec_a = _section_at_beat(deck_a, plan.cue_out_beat_prev)
     sec_b = _section_at_beat(deck_b, plan.cue_in_beat_next)
 
-    # Penalize cold-entering directly on a mid-song drop (kills buildup/hype)
+    # Penalize cold-entering directly on a mid-song drop OR skipping past Deck B's first drop
+    drops_b = [s for s in deck_b.sections if s.label == "drop"]
     arc_b_score = 1.0
     if sec_b is not None and sec_b.label == "drop" and sec_b.start_beat > 0:
         # Only acceptable if deliberate quick_cut drop-swap
         arc_b_score = 0.70 if plan.transition_style == "quick_cut" else 0.20
-    elif sec_b is not None and sec_b.label in ("intro", "build", "breakdown", "groove"):
+    elif drops_b and plan.cue_in_beat_next >= drops_b[0].end_beat:
+        # Skipped past Deck B's first full drop/chorus
+        arc_b_score = 0.60 if plan.transition_style == "quick_cut" else 0.40
+    elif sec_b is not None and sec_b.label in ("intro", "build", "buildup", "breakdown", "groove"):
         arc_b_score = 1.0
 
     # Reward letting Track A's first full drop play out before exiting
