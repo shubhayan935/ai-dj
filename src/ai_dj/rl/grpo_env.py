@@ -542,7 +542,7 @@ def _cdj_move_craft_score(
     if deck_b.sections:
         for sec in deck_b.sections:
             if abs(landing_beat - sec.start_beat) <= 1:
-                landing_score = 1.0 if sec.label in ("drop", "groove", "build") else 0.75
+                landing_score = 1.0 if sec.label in ("drop", "groove", "build", "buildup") else 0.75
                 break
     elif landing_beat % 16 == 0:
         landing_score = 0.75
