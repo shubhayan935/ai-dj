@@ -23,6 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 from ai_dj.audio.analyzer import AudioTrackCard, camelot_distance
+from ai_dj.audio.cdj_dsl import CDJProgram
 from ai_dj.audio.set_renderer import enforce_song_arc_cue_in, enforce_song_arc_cue_out
 from ai_dj.rl.audio_native import build_audio_native_messages
 from ai_dj.rl.grpo_env import (
@@ -138,19 +139,24 @@ def _build_plan_for_family(
             "loop_a_tighten": False,
             "hold_a_stem": "none",
             "exit_fx": "none",
-            "dsl_program": {
+            "dsl_program": CDJProgram.model_validate({
+                "name": "extended_tease",
                 "overlap_beats": ov,
                 "deck_a": {
-                    "drums": [[0, 1.0], [24, 0.85], [32, 0.0], [ov, 0.0]],
-                    "bass": [[0, 1.0], [31, 1.0], [32, 0.0], [ov, 0.0]],
-                    "other": [[0, 1.0], [28, 0.0], [ov, 0.0]],
-                    "vocals": [[0, 1.0], [20, 0.0], [ov, 0.0]],
+                    "drums_low": [{"beat": 0, "gain": 1.0}, {"beat": 31, "gain": 1.0}, {"beat": 32, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
+                    "drums_mid": [{"beat": 0, "gain": 1.0}, {"beat": 24, "gain": 0.85}, {"beat": 32, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
+                    "drums_high": [{"beat": 0, "gain": 1.0}, {"beat": 20, "gain": 0.5}, {"beat": 32, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
+                    "bass": [{"beat": 0, "gain": 1.0}, {"beat": 31, "gain": 1.0}, {"beat": 32, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
+                    "other": [{"beat": 0, "gain": 1.0}, {"beat": 28, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
+                    "vocals": [{"beat": 0, "gain": 1.0}, {"beat": 20, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
                 },
                 "deck_b": {
-                    "drums": [[0, 0.0], [8, 0.35], [24, 0.85], [32, 1.0], [ov, 1.0]],
-                    "bass": [[0, 0.0], [31, 0.0], [32, 1.0], [ov, 1.0]],
-                    "other": [[0, 0.0], [8, 0.50], [28, 1.0], [ov, 1.0]],
-                    "vocals": [[0, 0.0], [32, 0.0], [36, 1.0], [ov, 1.0]],
+                    "drums_low": [{"beat": 0, "gain": 0.0}, {"beat": 31, "gain": 0.0}, {"beat": 32, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
+                    "drums_mid": [{"beat": 0, "gain": 0.0}, {"beat": 16, "gain": 0.45}, {"beat": 32, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
+                    "drums_high": [{"beat": 0, "gain": 0.0}, {"beat": 8, "gain": 0.65}, {"beat": 24, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
+                    "bass": [{"beat": 0, "gain": 0.0}, {"beat": 31, "gain": 0.0}, {"beat": 32, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
+                    "other": [{"beat": 0, "gain": 0.0}, {"beat": 8, "gain": 0.50}, {"beat": 28, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
+                    "vocals": [{"beat": 0, "gain": 0.0}, {"beat": 32, "gain": 0.0}, {"beat": 36, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
                     "loop": {
                         "start_beat": 0,
                         "end_beat": 24,
@@ -169,7 +175,7 @@ def _build_plan_for_family(
                         "end_hz": 2400.0,
                     }
                 ],
-            },
+            }).model_dump(),
         }
 
     if family == "loop_tighten_fx":
