@@ -529,7 +529,12 @@ def render_transition(
     phase_corr_samples = 0
     if spec.inject_beat_shift_ms == 0.0:
         ov_a_m = _to_mono(ov_a_for_lock)
-        ov_b_m = _to_mono(base_b[:, :ov_n])
+        ov_b_lock_src = (
+            normalize_lufs(base_b[:, :ov_n], sr, spec.target_lufs)
+            if spec.normalize_segments
+            else base_b[:, :ov_n]
+        )
+        ov_b_m = _to_mono(ov_b_lock_src)
         phase_corr_samples = _phase_align_shift_samples(ov_a_m, ov_b_m, sr, card_a.bpm)
     inject_samples = int(round((spec.inject_beat_shift_ms / 1000.0) * sr))
     total_shift = -lead_in_stretched + phase_corr_samples + inject_samples
