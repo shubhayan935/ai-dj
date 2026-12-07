@@ -301,3 +301,29 @@ def test_model_trim_tease_and_quiet_intro_phase_lock(tmp_path: Path) -> None:
     qa = verify_transition(res, card_a, card_b, spec)
     assert qa.mid_transition_dip_db >= 0.0
 
+    # Verify model-controlled beat_sync toggle: True locks kicks <15 ms; False leaves freeform
+    # offset untouched and does not flag off_beat in QA.
+    spec_sync = RenderSpec(
+        cue_out_beat_a=16,
+        cue_in_beat_b=16,
+        overlap_beats=32,
+        transition_style="bass_swap",
+        beat_sync=True,
+        normalize_segments=False,
+        context_beats=8,
+    )
+    res_sync = render_transition(card_a, card_b, spec_sync, sr=sr, stereo=False, use_demucs=False)
+    qa_sync = verify_transition(res_sync, card_a, card_b, spec_sync)
+    assert qa_sync.beat_drift_ms <= 15.0
+    assert qa_sync.beat_aligned is True
+    assert "off_beat" not in qa_sync.defects_detected
+
+    spec_free = spec_sync.model_copy(update={"beat_sync": False})
+    res_free = render_transition(card_a, card_b, spec_free, sr=sr, stereo=False, use_demucs=False)
+    qa_free = verify_transition(res_free, card_a, card_b, spec_free)
+    assert abs(res_free.phase_correction_ms) < 1e-6
+    assert qa_free.beat_drift_ms >= 80.0
+    assert qa_free.beat_aligned is True
+    assert "off_beat" not in qa_free.defects_detected
+
+

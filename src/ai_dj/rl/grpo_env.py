@@ -111,6 +111,7 @@ class CreativeMixPlan:
     exit_fx: Literal["none", "hpf_sweep", "echo_out", "hpf_echo_out"] = "none"
     trim_b_db: float = 0.0
     blend_curve: Literal["constant_energy", "dip_to_breakdown", "hard_swap"] = "constant_energy"
+    beat_sync: bool = True
     dsl_program: CDJProgram | None = None
 
 
@@ -414,6 +415,8 @@ def parse_creative_plan(
         if raw_curve in ("constant_energy", "dip_to_breakdown", "hard_swap")
         else "constant_energy"
     )
+    raw_sync = obj.get("beat_sync", True)
+    beat_sync = raw_sync if isinstance(raw_sync, bool) else str(raw_sync).strip().lower() not in ("false", "0", "no")
 
     dsl_prog: CDJProgram | None = None
     if isinstance(obj.get("dsl_program"), dict):
@@ -441,6 +444,7 @@ def parse_creative_plan(
             exit_fx=exit_fx,  # type: ignore[arg-type]
             trim_b_db=trim_b,
             blend_curve=blend_curve,  # type: ignore[arg-type]
+            beat_sync=beat_sync,
             dsl_program=dsl_prog,
         ),
         None,
@@ -782,6 +786,7 @@ def score_creative_plan(
             exit_fx=plan.exit_fx,
             trim_b_db=plan.trim_b_db,
             blend_curve=plan.blend_curve,
+            beat_sync=plan.beat_sync,
             dsl_program=plan.dsl_program,
             context_beats=12,
         )

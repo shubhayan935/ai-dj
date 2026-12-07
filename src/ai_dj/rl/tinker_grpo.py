@@ -535,6 +535,7 @@ def plan_and_render_electronic_set(
             exit_fx=plan.exit_fx,
             trim_b_db=plan.trim_b_db,
             blend_curve=plan.blend_curve,
+            beat_sync=plan.beat_sync,
             dsl_program=plan.dsl_program,
             context_beats=16,
         )
@@ -685,6 +686,7 @@ def mix_song_pair(
         exit_fx=plan.exit_fx,
         trim_b_db=plan.trim_b_db,
         blend_curve=plan.blend_curve,
+        beat_sync=plan.beat_sync,
         dsl_program=plan.dsl_program,
         context_beats=16,
     )

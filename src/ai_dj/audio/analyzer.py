@@ -460,6 +460,33 @@ def segment_track_sections(
     return sections
 
 
+def _kick_flux_bpm_score(y: np.ndarray, sr: int, bpm: float) -> float:
+    """Multi-beat (1, 2, 4, 8-beat) autocorrelation of <160 Hz kick RMS flux at `bpm`."""
+    if bpm < 55.0 or bpm > 195.0 or len(y) < sr * 6:
+        return 0.0
+    from scipy.signal import butter, sosfiltfilt
+
+    hop = 128 if sr <= 24000 else 256
+    sos = butter(4, min(160.0 / (0.5 * sr), 0.9), btype="lowpass", output="sos")
+    low = sosfiltfilt(sos, y.astype(np.float64))
+    n_f = len(low) // hop
+    if n_f < 32:
+        return 0.0
+    frames = low[: n_f * hop].reshape(n_f, hop)
+    rms = np.sqrt(np.mean(frames**2, axis=1))
+    flux = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+    env = np.convolve(flux, np.array([0.25, 0.5, 0.25], dtype=np.float64), mode="same")
+    env = env - np.mean(env)
+    score = 0.0
+    for mult in (1, 2, 4, 8):
+        lag = int(round(mult * (60.0 / bpm) * sr / hop))
+        if 4 <= lag < len(env) // 2:
+            denom = float(np.linalg.norm(env[:-lag]) * np.linalg.norm(env[lag:]))
+            if denom > 1e-8:
+                score += float(np.dot(env[:-lag], env[lag:])) / denom
+    return score
+
+
 def analyze_track(
     audio_path: Path,
     *,
@@ -480,6 +507,28 @@ def analyze_track(
         tightness=120.0,
     )
     bpm = float(np.asarray(tempo).reshape(-1)[0])
+    # Guard against 4/3 or octave tempo-harmonic hallucinations (e.g. 100 BPM tagged as 132 BPM)
+    base_score = _kick_flux_bpm_score(y, sr, bpm)
+    if base_score > 0.0:
+        best_cand, best_sc = bpm, base_score
+        for mult in (0.75, 2.0 / 3.0, 0.5, 4.0 / 3.0):
+            center = bpm * mult
+            if 75.0 <= center <= 165.0:
+                for delta in (-2.0, -1.0, 0.0, 1.0, 2.0):
+                    cand = center + delta
+                    if 75.0 <= cand <= 165.0:
+                        sc = _kick_flux_bpm_score(y, sr, cand)
+                        if sc > best_sc * 1.25:
+                            best_sc, best_cand = sc, cand
+        if abs(best_cand - bpm) > 2.0:
+            tempo, beat_frames = librosa.beat.beat_track(
+                onset_envelope=onset_env,
+                sr=sr,
+                hop_length=hop_length,
+                bpm=best_cand,
+                tightness=200.0,
+            )
+            bpm = float(np.asarray(tempo).reshape(-1)[0])
     beat_times = [
         round(float(t), 4)
         for t in librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop_length)

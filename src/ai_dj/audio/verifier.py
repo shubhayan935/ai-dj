@@ -83,37 +83,114 @@ def _lowpass_kick_band(sig: np.ndarray, sr: int) -> np.ndarray | None:
     return low if float(np.sqrt(np.mean(low**2))) >= 1e-4 else None
 
 
-def _corr_lag_ms(
-    sig_a: np.ndarray, sig_b: np.ndarray, sr: int, bpm: float, hop: int = 256
-) -> float:
-    env_a = librosa.onset.onset_strength(y=sig_a, sr=sr, hop_length=hop)
-    env_b = librosa.onset.onset_strength(y=sig_b, sr=sr, hop_length=hop)
+def _kick_flux_env(sig: np.ndarray, hop: int) -> np.ndarray:
+    n_f = len(sig) // hop
+    if n_f < 8:
+        return np.zeros(0, dtype=np.float64)
+    frames = sig[: n_f * hop].astype(np.float64).reshape(n_f, hop)
+    rms = np.sqrt(np.mean(frames**2, axis=1))
+    flux = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+    return np.convolve(flux, np.array([0.25, 0.5, 0.25], dtype=np.float64), mode="same")
+
+
+def _corr_lag_with_conf(
+    sig_a: np.ndarray, sig_b: np.ndarray, sr: int, bpm: float, hop: int = 256, *, use_kick_flux: bool = False
+) -> tuple[float, float]:
+    if use_kick_flux:
+        env_a = _kick_flux_env(sig_a, hop)
+        env_b = _kick_flux_env(sig_b, hop)
+    else:
+        env_a = librosa.onset.onset_strength(y=sig_a, sr=sr, hop_length=hop)
+        env_b = librosa.onset.onset_strength(y=sig_b, sr=sr, hop_length=hop)
     n = min(len(env_a), len(env_b))
     if n < 16:
-        return 0.0
+        return 0.0, 0.0
     a = env_a[:n] - np.mean(env_a[:n])
     b = env_b[:n] - np.mean(env_b[:n])
     denom = float(np.linalg.norm(a) * np.linalg.norm(b))
     if denom < 1e-8:
-        return 0.0
+        return 0.0, 0.0
 
     half_beat_sec = 0.5 * (60.0 / max(bpm, 60.0))
     max_lag_frames = min(max(2, int(round(half_beat_sec * sr / hop))), n // 3)
     best_lag = 0
-    best_corr = -1e9
+    best_score = -1e9
+    best_raw = 0.0
     for lag in range(-max_lag_frames, max_lag_frames + 1):
         if lag >= 0:
             corr = float(np.dot(a[lag:], b[: n - lag]))
         else:
             corr = float(np.dot(a[: n + lag], b[-lag:]))
-        # Mild proximity prior so an ambiguous offbeat/syncopation in a short window
-        # does not jump to +-half-beat when downbeats are locked
-        prior = 1.0 - 0.12 * (abs(lag) / float(max_lag_frames))
+        prior = 1.0 - 0.08 * (abs(lag) / float(max_lag_frames))
         score = corr * prior
-        if score > best_corr:
-            best_corr = score
+        if score > best_score:
+            best_score = score
             best_lag = lag
-    return abs(best_lag) * (hop / float(sr)) * 1000.0
+            best_raw = corr
+    return abs(best_lag) * (hop / float(sr)) * 1000.0, best_raw / denom
+
+
+def _corr_lag_ms(
+    sig_a: np.ndarray, sig_b: np.ndarray, sr: int, bpm: float, hop: int = 256, *, use_kick_flux: bool = False
+) -> float:
+    lag_ms, _ = _corr_lag_with_conf(sig_a, sig_b, sr, bpm, hop=hop, use_kick_flux=use_kick_flux)
+    return lag_ms
+
+
+def _folded_kick_lag_ms(
+    low_a: np.ndarray,
+    low_b: np.ndarray,
+    sr: int,
+    bpm: float,
+    hop: int,
+) -> tuple[float, float] | None:
+    """Measure kick phase offset (ms) by folding each deck's <160 Hz kick flux modulo 1 beat."""
+    beat_samp_f = (60.0 / max(bpm, 60.0)) * sr
+    beat_frames = max(8, int(round(beat_samp_f / hop)))
+
+    def _strongest_win(sig: np.ndarray, win_sec: float = 8.0) -> tuple[np.ndarray, int]:
+        win_n = int(win_sec * sr)
+        if len(sig) <= int(10.0 * sr) or len(sig) <= win_n:
+            return sig, 0
+        step_n = int(1.0 * sr)
+        best_s, best_e = 0, -1.0
+        for s0 in range(0, len(sig) - win_n + 1, step_n):
+            e = float(np.sqrt(np.mean(sig[s0 : s0 + win_n] ** 2)))
+            if e > best_e:
+                best_e, best_s = e, s0
+        return sig[best_s : best_s + win_n], best_s
+
+    wa, off_a = _strongest_win(low_a)
+    wb, off_b = _strongest_win(low_b)
+    if float(np.sqrt(np.mean(wa**2))) < 0.012 or float(np.sqrt(np.mean(wb**2))) < 0.012:
+        return None
+    env_a = _kick_flux_env(wa, hop)
+    env_b = _kick_flux_env(wb, hop)
+    if len(env_a) < beat_frames * 2 or len(env_b) < beat_frames * 2:
+        return None
+
+    prof_a = np.zeros(beat_frames, dtype=np.float64)
+    prof_b = np.zeros(beat_frames, dtype=np.float64)
+    for i, val in enumerate(env_a):
+        phase = ((off_a + i * hop) % beat_samp_f) / beat_samp_f
+        prof_a[int(round(phase * beat_frames)) % beat_frames] += float(val)
+    for i, val in enumerate(env_b):
+        phase = ((off_b + i * hop) % beat_samp_f) / beat_samp_f
+        prof_b[int(round(phase * beat_frames)) % beat_frames] += float(val)
+
+    pa = prof_a - np.mean(prof_a)
+    pb = prof_b - np.mean(prof_b)
+    denom = float(np.linalg.norm(pa) * np.linalg.norm(pb))
+    if denom < 1e-8:
+        return None
+    half_b = beat_frames // 2
+    best_lag, best_corr = 0, -1e9
+    for lag in range(-half_b, half_b + 1):
+        c = float(np.dot(pa, np.roll(pb, lag)))
+        if c > best_corr:
+            best_corr = c
+            best_lag = lag
+    return abs(best_lag) * (hop / float(sr)) * 1000.0, best_corr / denom
 
 
 def _measure_beat_drift_ms(
@@ -122,31 +199,41 @@ def _measure_beat_drift_ms(
     sr: int,
     bpm: float,
 ) -> float:
-    """Measure <160 Hz kick phase/drift offset (ms) across global and sliding 2.5s windows."""
-    hop = 256 if sr <= 24000 else 512
+    """Measure <160 Hz kick phase/drift offset (ms) via beat-folded kick flux + tempo-drift check."""
+    hop = 128 if sr <= 24000 else 256
     low_a = _lowpass_kick_band(stem_a, sr)
     low_b = _lowpass_kick_band(stem_b, sr)
-    if low_a is not None and low_b is not None:
-        sa, sb = low_a, low_b
-    else:
-        sa, sb = stem_a, stem_b
+    use_flux = low_a is not None and low_b is not None
 
-    global_ms = _corr_lag_ms(sa, sb, sr, bpm, hop=hop)
+    if use_flux and low_a is not None and low_b is not None:
+        folded = _folded_kick_lag_ms(low_a, low_b, sr, bpm, hop)
+        if folded is not None:
+            fold_ms, fold_corr = folded
+            # Check for tempo-mismatch spinning (e.g. 100 BPM vs 128 BPM) only when BOTH halves
+            # of BOTH decks have full-strength kicks (skip kick-less intros/breakdowns).
+            n_tot = min(len(low_a), len(low_b))
+            half_n = n_tot // 2
+            spin_ms = 0.0
+            if half_n >= int(6.0 * sr):
+                ra1 = float(np.sqrt(np.mean(low_a[:half_n] ** 2)))
+                ra2 = float(np.sqrt(np.mean(low_a[half_n:n_tot] ** 2)))
+                rb1 = float(np.sqrt(np.mean(low_b[:half_n] ** 2)))
+                rb2 = float(np.sqrt(np.mean(low_b[half_n:n_tot] ** 2)))
+                both_halves_active = (
+                    min(ra1, ra2) >= 0.70 * max(ra1, ra2, 1e-6)
+                    and min(rb1, rb2) >= 0.70 * max(rb1, rb2, 1e-6)
+                )
+                if both_halves_active:
+                    f1 = _folded_kick_lag_ms(low_a[:half_n], low_b[:half_n], sr, bpm, hop)
+                    f2 = _folded_kick_lag_ms(low_a[half_n:n_tot], low_b[half_n:n_tot], sr, bpm, hop)
+                    if f1 is not None and f2 is not None and f1[1] >= 0.35 and f2[1] >= 0.35:
+                        spin_ms = max(f1[0], f2[0])
+            if fold_corr >= 0.25:
+                return round(max(fold_ms, spin_ms), 2)
 
-    # Also check sliding 2.5s windows so linear tempo drift is never hidden by midpoint lock
-    n_tot = min(len(sa), len(sb))
-    win_n = int(round(2.5 * sr))
-    step_n = int(round(1.5 * sr))
-    win_lags: list[float] = []
-    if n_tot >= win_n + step_n:
-        for s0 in range(0, n_tot - win_n + 1, step_n):
-            wa, wb = sa[s0 : s0 + win_n], sb[s0 : s0 + win_n]
-            if float(np.sqrt(np.mean(wa**2))) < 1e-4 or float(np.sqrt(np.mean(wb**2))) < 1e-4:
-                continue
-            win_lags.append(_corr_lag_ms(wa, wb, sr, bpm, hop=hop))
-    if win_lags:
-        p75_win_ms = float(np.percentile(win_lags, 75))
-        return round(max(global_ms, p75_win_ms), 2)
+    sa = low_a if use_flux and low_a is not None else stem_a
+    sb = low_b if use_flux and low_b is not None else stem_b
+    global_ms, _ = _corr_lag_with_conf(sa, sb, sr, bpm, hop=hop, use_kick_flux=use_flux)
     return round(global_ms, 2)
 
 
@@ -185,7 +272,7 @@ def verify_transition(
         sr,
         card_a.bpm,
     )
-    beat_aligned = beat_drift_ms <= cfg.max_beat_drift_ms
+    beat_aligned = (not spec.beat_sync) or (beat_drift_ms <= cfg.max_beat_drift_ms)
 
     # 2. Phrase-grid alignment: aligned to the track's detected bar-1 phrase phase (or % 8)
     def _is_phrase_aligned(card: AudioTrackCard, cue_beat: int) -> bool:

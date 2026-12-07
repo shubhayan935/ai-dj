@@ -51,6 +51,8 @@ class RenderSpec(BaseModel):
     exit_fx: Literal["none", "hpf_sweep", "echo_out", "hpf_echo_out"] = "none"
     trim_b_db: float = Field(default=0.0, ge=-3.0, le=4.0)
     blend_curve: Literal["constant_energy", "dip_to_breakdown", "hard_swap"] = "constant_energy"
+    # Model-controlled CDJ Beat Sync toggle (True = hardware kick phase-lock; False = freeform cut)
+    beat_sync: bool = True
     # Optional composable beat-indexed CDJ DSL program (overrides fixed transition styles)
     dsl_program: CDJProgram | None = None
     context_beats: int = Field(default=16, ge=4, le=32)
@@ -303,6 +305,22 @@ def _apply_beat_synced_echo_out(
     return (dry + wet.astype(np.float32)).astype(np.float32)
 
 
+def _kick_onset_flux(low_sig: np.ndarray, hop: int) -> np.ndarray:
+    """Compute <160 Hz kick attack flux directly from frame RMS positive first-difference.
+
+    Unlike librosa.onset.onset_strength (whose default 128-bin Mel filterbank spans up to
+    sr/2 so ~126 bins on a 160 Hz low-passed signal are stopband noise), direct RMS flux
+    gives razor-sharp, sub-6ms kick peaks.
+    """
+    n_f = len(low_sig) // hop
+    if n_f < 8:
+        return np.zeros(0, dtype=np.float64)
+    frames = low_sig[: n_f * hop].astype(np.float64).reshape(n_f, hop)
+    rms = np.sqrt(np.mean(frames**2, axis=1))
+    flux = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+    return np.convolve(flux, np.array([0.25, 0.5, 0.25], dtype=np.float64), mode="same")
+
+
 def _beat_folded_kick_phase_shift(
     low_a: np.ndarray,
     low_b_full: np.ndarray,
@@ -310,18 +328,20 @@ def _beat_folded_kick_phase_shift(
     bpm: float,
     hop: int,
 ) -> int | None:
-    """Align Deck B's <160 Hz kicks to Deck A modulo 1 beat when Track B enters on a quiet intro.
+    """Align Deck B's <160 Hz kicks to Deck A modulo 1 beat using direct kick RMS flux.
 
-    Because both decks are already at the same BPM and start at t=0, folding each deck's
-    strongest kick window modulo `beat_frames` recovers the exact beat-grid phase offset
-    even when Track B has zero kicks during the overlap itself. Returns None if no
-    confident kick phase estimate can be formed.
+    Because both decks are at the same BPM and start at t=0, folding each deck's strongest
+    kick window modulo the exact floating-point beat period recovers the sub-6ms beat-grid
+    phase offset even across quiet intros, breakdowns, or syncopated bars.
+    Returns None if no confident kick phase estimate can be formed.
     """
-    beat_frames = max(4, int(round((60.0 / max(bpm, 60.0)) * sr / hop)))
+    beat_sec = 60.0 / max(bpm, 60.0)
+    beat_samp_f = beat_sec * sr
+    beat_frames = max(8, int(round(beat_samp_f / hop)))
 
-    def _strongest_window(sig: np.ndarray, win_sec: float = 6.0) -> tuple[np.ndarray, int]:
+    def _strongest_window(sig: np.ndarray, win_sec: float = 8.0) -> tuple[np.ndarray, int]:
         win_n = int(win_sec * sr)
-        if len(sig) <= win_n:
+        if len(sig) <= int(12.0 * sr) or len(sig) <= win_n:
             return sig, 0
         step_n = int(1.0 * sr)
         best_s, best_e = 0, -1.0
@@ -333,18 +353,14 @@ def _beat_folded_kick_phase_shift(
 
     wa, off_a = _strongest_window(low_a)
     wb, off_b = _strongest_window(low_b_full)
-    if float(np.sqrt(np.mean(wa**2))) < 0.015 or float(np.sqrt(np.mean(wb**2))) < 0.015:
+    if float(np.sqrt(np.mean(wa**2))) < 0.012 or float(np.sqrt(np.mean(wb**2))) < 0.012:
         return None
 
-    env_a = librosa.onset.onset_strength(y=wa, sr=sr, hop_length=hop)
-    env_b = librosa.onset.onset_strength(y=wb, sr=sr, hop_length=hop)
+    env_a = _kick_onset_flux(wa, hop)
+    env_b = _kick_onset_flux(wb, hop)
     if len(env_a) < beat_frames * 2 or len(env_b) < beat_frames * 2:
         return None
 
-    # Fold each onset envelope into a single beat-period profile anchored to t=0 using exact
-    # floating-point sample period (avoids integer-frame rounding drift over late offsets).
-    beat_sec = 60.0 / max(bpm, 60.0)
-    beat_samp_f = beat_sec * sr
     prof_a = np.zeros(beat_frames, dtype=np.float64)
     prof_b = np.zeros(beat_frames, dtype=np.float64)
     for i, val in enumerate(env_a):
@@ -362,17 +378,14 @@ def _beat_folded_kick_phase_shift(
 
     half_beat = beat_frames // 2
     best_lag = 0
-    best_score = -1e9
-    best_corr = 0.0
+    best_corr = -1e9
     for lag in range(-half_beat, half_beat + 1):
         shifted_b = np.roll(pb, lag)
         corr = float(np.dot(pa, shifted_b))
-        prior = 1.0 - 0.08 * (abs(lag) / float(max(1, half_beat)))
-        if corr * prior > best_score:
-            best_score = corr * prior
-            best_lag = lag
+        if corr > best_corr:
             best_corr = corr
-    if (best_corr / denom) < 0.25:
+            best_lag = lag
+    if (best_corr / denom) < 0.22:
         return None
     return int(best_lag * hop)
 
@@ -386,10 +399,8 @@ def _phase_align_shift_samples(
     full_b_mono: np.ndarray | None = None,
 ) -> int:
     """Find sample shift in [-half_beat, +half_beat] that locks Track B's <160 Hz kicks to A."""
-    hop = 256 if sr <= 24000 else 512
+    hop = 128 if sr <= 24000 else 256  # ~5.8 ms resolution
 
-    # Low-pass below 160 Hz only when BOTH decks have low-end kick energy so we never
-    # correlate Track A's kicks against Track B's offbeat high-frequency hats.
     def _lowpass_kick(sig: np.ndarray, min_rms: float = 0.012) -> np.ndarray | None:
         if len(sig) < 256:
             return None
@@ -400,23 +411,25 @@ def _phase_align_shift_samples(
     low_a = _lowpass_kick(ov_a_mono)
     if low_a is None:
         return 0
-    low_b = _lowpass_kick(ov_b_mono, min_rms=0.04)
+    low_b = _lowpass_kick(ov_b_mono, min_rms=0.03)
+    if low_b is not None:
+        folded = _beat_folded_kick_phase_shift(low_a, low_b, sr, bpm, hop)
+        if folded is not None:
+            return folded
+    elif full_b_mono is not None and len(full_b_mono) > len(ov_b_mono):
+        # Quiet or kick-less intro on Track B: fold kicks from Track B's full post-cue body
+        low_b_full = _lowpass_kick(full_b_mono, min_rms=0.015)
+        if low_b_full is not None:
+            folded = _beat_folded_kick_phase_shift(low_a, low_b_full, sr, bpm, hop)
+            if folded is not None:
+                return folded
+
+    # Fallback: direct local overlap kick-flux cross-correlation
     if low_b is None:
-        # Quiet or kick-less intro on Track B: try beat-folded kicks from Track B's full
-        # post-cue body first; if rejected (None), fall back to local overlap correlation.
-        if full_b_mono is not None and len(full_b_mono) > len(ov_b_mono):
-            low_b_full = _lowpass_kick(full_b_mono, min_rms=0.015)
-            if low_b_full is not None:
-                folded = _beat_folded_kick_phase_shift(low_a, low_b_full, sr, bpm, hop)
-                if folded is not None:
-                    return folded
         low_b = _lowpass_kick(ov_b_mono, min_rms=0.012)
         if low_b is None:
             return 0
     ka, kb = low_a, low_b
-
-    # When the overlap is long (>8s), lock onto the strongest joint kick-energy 6s window
-    # so quiet intros/breakdowns at one end do not bias the kick alignment.
     n_samp = min(len(ka), len(kb))
     win_samp = int(6.0 * sr)
     if n_samp > int(8.0 * sr) and win_samp < n_samp:
@@ -434,8 +447,8 @@ def _phase_align_shift_samples(
             ka = ka[best_s : best_s + win_samp]
             kb = kb[best_s : best_s + win_samp]
 
-    env_a = librosa.onset.onset_strength(y=ka, sr=sr, hop_length=hop)
-    env_b = librosa.onset.onset_strength(y=kb, sr=sr, hop_length=hop)
+    env_a = _kick_onset_flux(ka, hop)
+    env_b = _kick_onset_flux(kb, hop)
     n = min(len(env_a), len(env_b))
     if n < 16:
         return 0
@@ -448,25 +461,17 @@ def _phase_align_shift_samples(
     half_beat_sec = 0.5 * (60.0 / max(bpm, 60.0))
     max_lag = max(2, int(round(half_beat_sec * sr / hop)))
     best_lag = 0
-    best_score = -1e9
-    best_raw_corr = 0.0
+    best_raw_corr = -1e9
     for lag in range(-max_lag, max_lag + 1):
         if lag >= 0:
             corr = float(np.dot(a[lag:], b[: n - lag]))
         else:
             corr = float(np.dot(a[: n + lag], b[-lag:]))
-        # Mild proximity prior so near-zero downbeat beats an ambiguous ±half-beat upbeat
-        prior = 1.0 - 0.12 * (abs(lag) / float(max_lag))
-        score = corr * prior
-        if score > best_score:
-            best_score = score
-            best_lag = lag
+        if corr > best_raw_corr:
             best_raw_corr = corr
-    norm_corr = best_raw_corr / denom
-    # Both decks already passed the <160 Hz kick-energy check; only reject near-zero noise correlation.
-    if norm_corr < 0.12:
+            best_lag = lag
+    if (best_raw_corr / denom) < 0.12:
         return 0
-    # Positive lag means A peaks occur `lag` frames after B -> delay B by +lag * hop
     return int(best_lag * hop)
 
 
@@ -615,9 +620,9 @@ def render_transition(
     lead_in_stretched = int(round(lead_in_orig / max(applied_rate, 0.5)))
     base_b = _shift_signal(stretched_b, -lead_in_stretched, ov_n + post_n)
 
-    # Post-stretch onset phase-lock (auto-aligns kicks to <15 ms unless defect shift is injected)
+    # Post-stretch CDJ Beat Sync (auto-aligns kicks to <15 ms when beat_sync=True)
     phase_corr_samples = 0
-    if spec.inject_beat_shift_ms == 0.0:
+    if spec.beat_sync and spec.inject_beat_shift_ms == 0.0:
         ov_a_m = _to_mono(ov_a_for_lock)
         base_b_norm = normalize_lufs(base_b, sr, spec.target_lufs) if spec.normalize_segments else base_b
         ov_b_m = _to_mono(base_b_norm[:, :ov_n])
