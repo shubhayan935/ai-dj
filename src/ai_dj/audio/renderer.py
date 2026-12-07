@@ -833,7 +833,7 @@ def render_transition(
                 if spec.hat_morph_end_frac is not None
                 else max(0.20, eff_swap_frac)
             )
-            if spec.blend_curve == "constant_energy":
+            if eff_swap_frac > swap_frac:
                 hat_end = max(hat_end, eff_swap_frac)
             s_d_hi = _smoothstep(t / max(0.15, hat_end))
             g_a_d_hi = np.cos(0.5 * np.pi * s_d_hi)
@@ -1085,7 +1085,7 @@ def render_transition(
                 if spec.hat_morph_end_frac is not None
                 else max(0.20, hpss_swap_frac)
             )
-            if spec.blend_curve == "constant_energy":
+            if hpss_swap_frac > spec.bass_swap_beat_frac:
                 hat_end = max(hat_end, hpss_swap_frac)
             hat_start = max(0.0, hat_end - 0.30)
             s_hi = _smoothstep((t - hat_start) / max(0.15, hat_end - hat_start))
