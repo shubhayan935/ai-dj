@@ -309,12 +309,13 @@ def _beat_folded_kick_phase_shift(
     sr: int,
     bpm: float,
     hop: int,
-) -> int:
+) -> int | None:
     """Align Deck B's <160 Hz kicks to Deck A modulo 1 beat when Track B enters on a quiet intro.
 
     Because both decks are already at the same BPM and start at t=0, folding each deck's
     strongest kick window modulo `beat_frames` recovers the exact beat-grid phase offset
-    even when Track B has zero kicks during the overlap itself.
+    even when Track B has zero kicks during the overlap itself. Returns None if no
+    confident kick phase estimate can be formed.
     """
     beat_frames = max(4, int(round((60.0 / max(bpm, 60.0)) * sr / hop)))
 
@@ -333,12 +334,12 @@ def _beat_folded_kick_phase_shift(
     wa, off_a = _strongest_window(low_a)
     wb, off_b = _strongest_window(low_b_full)
     if float(np.sqrt(np.mean(wa**2))) < 0.015 or float(np.sqrt(np.mean(wb**2))) < 0.015:
-        return 0
+        return None
 
     env_a = librosa.onset.onset_strength(y=wa, sr=sr, hop_length=hop)
     env_b = librosa.onset.onset_strength(y=wb, sr=sr, hop_length=hop)
     if len(env_a) < beat_frames * 2 or len(env_b) < beat_frames * 2:
-        return 0
+        return None
 
     # Fold each onset envelope into a single beat-period profile anchored to t=0 using exact
     # floating-point sample period (avoids integer-frame rounding drift over late offsets).
@@ -357,7 +358,7 @@ def _beat_folded_kick_phase_shift(
     pb = prof_b - np.mean(prof_b)
     denom = float(np.linalg.norm(pa) * np.linalg.norm(pb))
     if denom < 1e-8:
-        return 0
+        return None
 
     half_beat = beat_frames // 2
     best_lag = 0
@@ -372,7 +373,7 @@ def _beat_folded_kick_phase_shift(
             best_lag = lag
             best_corr = corr
     if (best_corr / denom) < 0.25:
-        return 0
+        return None
     return int(best_lag * hop)
 
 
@@ -401,12 +402,14 @@ def _phase_align_shift_samples(
         return 0
     low_b = _lowpass_kick(ov_b_mono, min_rms=0.04)
     if low_b is None:
-        # Quiet or kick-less intro on Track B: align using beat-folded kicks from Track B's
-        # full post-cue body (overlap + post) so Track B lands dead-on-beat when kicks enter.
+        # Quiet or kick-less intro on Track B: try beat-folded kicks from Track B's full
+        # post-cue body first; if rejected (None), fall back to local overlap correlation.
         if full_b_mono is not None and len(full_b_mono) > len(ov_b_mono):
             low_b_full = _lowpass_kick(full_b_mono, min_rms=0.015)
             if low_b_full is not None:
-                return _beat_folded_kick_phase_shift(low_a, low_b_full, sr, bpm, hop)
+                folded = _beat_folded_kick_phase_shift(low_a, low_b_full, sr, bpm, hop)
+                if folded is not None:
+                    return folded
         low_b = _lowpass_kick(ov_b_mono, min_rms=0.012)
         if low_b is None:
             return 0
