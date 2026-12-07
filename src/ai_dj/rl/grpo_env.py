@@ -75,7 +75,7 @@ MOVE_FAMILIES: tuple[str, ...] = (
 
 def classify_move_family(plan: CreativeMixPlan) -> str:
     """Classify a parsed CreativeMixPlan into one of the 5 real-DJ move families."""
-    if plan.transition_style == "quick_cut" or plan.overlap_beats <= 16:
+    if plan.transition_style == "quick_cut" and plan.overlap_beats <= 16:
         return "drop_swap_cut"
     if plan.dsl_program is not None and plan.dsl_program.deck_b.loop is not None:
         return "extended_tease"
