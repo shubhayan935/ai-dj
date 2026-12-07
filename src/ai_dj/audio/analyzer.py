@@ -508,7 +508,10 @@ def analyze_track(
     )
     bpm = float(np.asarray(tempo).reshape(-1)[0])
     # Guard against 4/3 or octave tempo-harmonic hallucinations (e.g. 100 BPM tagged as 132 BPM)
-    base_score = _kick_flux_bpm_score(y, sr, bpm)
+    base_score = max(
+        (_kick_flux_bpm_score(y, sr, bpm + d) for d in (-2.0, -1.0, 0.0, 1.0, 2.0)),
+        default=0.0,
+    )
     if base_score > 0.0:
         best_cand, best_sc = bpm, base_score
         for mult in (0.75, 2.0 / 3.0, 0.5, 4.0 / 3.0):
