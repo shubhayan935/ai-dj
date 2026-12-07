@@ -1056,21 +1056,44 @@ def render_transition(
             # Progressive 3-band percussive morph in fast path (hats glide, kick+claps swap tight)
             pa_low, pa_mid, pa_hi = split_three_band(a_perc, sr, low_hz=180.0, high_hz=4000.0)
             pb_low, pb_mid, pb_hi = split_three_band(b_perc, sr, low_hz=180.0, high_hz=4000.0)
+            hpss_swap_frac = spec.bass_swap_beat_frac
+            s_hpss_swap = s_swap
+            if spec.blend_curve == "constant_energy":
+                a_low_ref = float(np.sqrt(np.mean(low_a**2)) + 1e-9)
+                win_2b = max(256, int(round(2.0 * beat_dur_a * sr)))
+                swap_s = int(round(hpss_swap_frac * ov_n))
+                b_at_swap = float(
+                    np.sqrt(np.mean(low_b[:, swap_s : min(ov_n, swap_s + win_2b)] ** 2))
+                )
+                if b_at_swap < 0.35 * a_low_ref:
+                    found_frac: float | None = None
+                    for pos in range(swap_s, max(swap_s + 1, ov_n - win_2b + 1), win_2b):
+                        e_b = float(np.sqrt(np.mean(low_b[:, pos : pos + win_2b] ** 2)))
+                        if e_b >= 0.35 * a_low_ref:
+                            found_frac = pos / float(max(ov_n, 1))
+                            break
+                    hpss_swap_frac = min(0.93, found_frac) if found_frac is not None else 0.93
+                    s_hpss_swap = _smoothstep((t - (hpss_swap_frac - swap_w / 2.0)) / swap_w)
+                    if spec.enable_bass_swap:
+                        gain_a_low = np.cos(0.5 * np.pi * s_hpss_swap)
+                        gain_b_low = np.sin(0.5 * np.pi * s_hpss_swap)
             hat_end = (
                 float(spec.hat_morph_end_frac)
                 if spec.hat_morph_end_frac is not None
-                else max(0.20, spec.bass_swap_beat_frac)
+                else max(0.20, hpss_swap_frac)
             )
+            if spec.blend_curve == "constant_energy":
+                hat_end = max(hat_end, hpss_swap_frac)
             hat_start = max(0.0, hat_end - 0.30)
             s_hi = _smoothstep((t - hat_start) / max(0.15, hat_end - hat_start))
             a_p = (
-                pa_low * np.cos(0.5 * np.pi * s_swap)
-                + pa_mid * np.cos(0.5 * np.pi * s_swap)
+                pa_low * np.cos(0.5 * np.pi * s_hpss_swap)
+                + pa_mid * np.cos(0.5 * np.pi * s_hpss_swap)
                 + pa_hi * np.cos(0.5 * np.pi * s_hi)
             )
             b_p = (
-                pb_low * np.sin(0.5 * np.pi * s_swap)
-                + pb_mid * np.sin(0.5 * np.pi * s_swap)
+                pb_low * np.sin(0.5 * np.pi * s_hpss_swap)
+                + pb_mid * np.sin(0.5 * np.pi * s_hpss_swap)
                 + pb_hi * np.sin(0.5 * np.pi * s_hi)
             )
             _, mid_ha, hi_ha = split_three_band(a_harm * g_a_harm, sr)
