@@ -214,7 +214,7 @@ def _measure_beat_drift_ms(
             n_tot = min(len(low_a), len(low_b))
             half_n = n_tot // 2
             spin_ms = 0.0
-            if half_n >= int(6.0 * sr):
+            if half_n >= int(3.0 * sr):
                 ra1 = float(np.sqrt(np.mean(low_a[:half_n] ** 2)))
                 ra2 = float(np.sqrt(np.mean(low_a[half_n:n_tot] ** 2)))
                 rb1 = float(np.sqrt(np.mean(low_b[:half_n] ** 2)))
