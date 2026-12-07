@@ -81,7 +81,7 @@ def classify_move_family(plan: CreativeMixPlan) -> str:
         return "extended_tease"
     if plan.transition_style == "stem_strip_blend" and plan.hold_a_stem in ("vocals", "harmony"):
         return "vocal_bridge"
-    if plan.loop_a_beats in (4, 8, 16) or (
+    if (plan.loop_a_beats in (4, 8, 16) and plan.loop_a_beats < plan.overlap_beats) or (
         plan.dsl_program is not None and plan.dsl_program.deck_a.loop is not None
     ):
         return "loop_tighten_fx"
