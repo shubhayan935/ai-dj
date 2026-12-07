@@ -222,3 +222,82 @@ def test_composable_cdj_dsl_execution() -> None:
     ra2, rb2, *_ = execute_cdj_program(prog_simple, sa16, sb16, sr, beat_dur)
     assert ra2.shape == (2, ov_16) and rb2.shape == (2, ov_16)
     assert np.isfinite(ra2).all() and np.isfinite(rb2).all()
+
+
+def test_model_trim_tease_and_quiet_intro_phase_lock(tmp_path: Path) -> None:
+    """Verify model-controlled trim_b_db, tease_b_beats, and beat-folded quiet-intro phase lock."""
+    import numpy as np
+    import soundfile as sf
+    from ai_dj.audio.analyzer import AudioTrackCard
+    from ai_dj.audio.renderer import _beat_folded_kick_phase_shift
+
+    sr = 22050
+    bpm = 128.0
+    beat_sec = 60.0 / bpm
+    beat_n = int(round(beat_sec * sr))
+    n_tot = beat_n * 64
+    t = np.arange(n_tot, dtype=np.float32) / sr
+
+    # Build a synthetic kick train (60 Hz thump on every beat)
+    def _kick_train(offset_samples: int) -> np.ndarray:
+        y = np.zeros(n_tot, dtype=np.float32)
+        env_len = int(0.09 * sr)
+        tt = np.arange(env_len, dtype=np.float32) / sr
+        kick = np.sin(2.0 * np.pi * (65.0 * np.exp(-8.0 * tt)) * tt) * np.exp(-32.0 * tt)
+        for b in range(64):
+            pos = b * beat_n + offset_samples
+            if 0 <= pos and pos + env_len < n_tot:
+                y[pos : pos + env_len] += 0.8 * kick
+        return y
+
+    k_a = _kick_train(0)
+    # Track B has a 16-beat silent intro followed by kicks shifted by +120 ms (~2646 samples)
+    shift_true = int(round(0.120 * sr))
+    k_b_full = _kick_train(shift_true)
+    k_b_full[: 16 * beat_n] = 0.0
+
+    corr_samples = _beat_folded_kick_phase_shift(k_a[: 16 * beat_n], k_b_full, sr, bpm, hop=256)
+    # To align B (late by +120ms) to A, we must shift B negatively by ~-120ms
+    assert abs(corr_samples + shift_true) <= 3 * 256
+
+    # Also verify RenderSpec accepts model-controlled trim_b_db, tease_b_beats, and blend_curve
+    wav_a = tmp_path / "a.wav"
+    wav_b = tmp_path / "b.wav"
+    ya = k_a + 0.1 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+    yb = k_b_full + 0.1 * np.sin(2.0 * np.pi * 330.0 * t).astype(np.float32)
+    sf.write(wav_a, ya, sr)
+    sf.write(wav_b, yb, sr)
+    beats = [round(i * beat_sec, 4) for i in range(64)]
+    card_a = AudioTrackCard(
+        track_id="a",
+        audio_path=str(wav_a),
+        duration_sec=n_tot / sr,
+        sample_rate=sr,
+        bpm=bpm,
+        bpm_stability=0.99,
+        key="A minor",
+        camelot="8A",
+        key_confidence=0.9,
+        integrated_lufs=-14.0,
+        peak_dbfs=-1.0,
+        mean_energy=0.5,
+        vocal_ratio=0.0,
+        beat_times=beats,
+    )
+    card_b = card_a.model_copy(update={"track_id": "b", "audio_path": str(wav_b)})
+    spec = RenderSpec(
+        cue_out_beat_a=16,
+        cue_in_beat_b=0,
+        overlap_beats=32,
+        transition_style="stem_strip_blend",
+        tease_b_beats=8,
+        trim_b_db=2.0,
+        blend_curve="constant_energy",
+        normalize_segments=False,
+        context_beats=8,
+    )
+    res = render_transition(card_a, card_b, spec, sr=sr, stereo=False, use_demucs=False)
+    assert np.isfinite(res.mix).all() and res.mix.size > 0
+    qa = verify_transition(res, card_a, card_b, spec)
+    assert qa.mid_transition_dip_db >= 0.0
+

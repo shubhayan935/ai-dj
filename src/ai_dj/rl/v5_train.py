@@ -23,7 +23,6 @@ from collections import Counter
 from pathlib import Path
 
 from ai_dj.audio.analyzer import AudioTrackCard, camelot_distance
-from ai_dj.audio.cdj_dsl import CDJProgram
 from ai_dj.audio.set_renderer import enforce_song_arc_cue_in, enforce_song_arc_cue_out
 from ai_dj.rl.audio_native import build_audio_native_messages
 from ai_dj.rl.grpo_env import (
@@ -76,6 +75,28 @@ def _pick_song_arc_cues(
     return cue_out_a, cue_in_b
 
 
+def _estimate_target_trim_b_db(
+    card_a: AudioTrackCard, card_b: AudioTrackCard, cue_out_a: int, cue_in_b: int
+) -> float:
+    """Compute realistic DJ channel-trim (+dB when Track B enters quieter than Track A)."""
+    sec_a = _section_at_beat(card_a, cue_out_a)
+    sec_b = _section_at_beat(card_b, cue_in_b)
+    ea = max(0.05, sec_a.energy if sec_a is not None else card_a.mean_energy)
+    eb = max(0.05, sec_b.energy if sec_b is not None else card_b.mean_energy)
+    ratio = ea / eb
+    if ratio >= 1.6:
+        raw_db = 2.5
+    elif ratio >= 1.3:
+        raw_db = 1.5
+    elif ratio >= 1.12:
+        raw_db = 0.75
+    elif ratio <= 0.75:
+        raw_db = -1.0
+    else:
+        raw_db = 0.0
+    return round(min(3.5, max(-1.5, raw_db)), 2)
+
+
 def _build_plan_for_family(
     family: str,
     card_a: AudioTrackCard,
@@ -85,6 +106,7 @@ def _build_plan_for_family(
     if family == "drop_swap_cut":
         ov = 16
         cue_out_a, cue_in_b = _pick_song_arc_cues(card_a, card_b, ov)
+        trim_b = _estimate_target_trim_b_db(card_a, card_b, cue_out_a, cue_in_b)
         return {
             "next_track_id": card_b.track_id,
             "transition_style": "quick_cut",
@@ -98,13 +120,17 @@ def _build_plan_for_family(
             "vocal_entry_b_start_frac": 0.50,
             "loop_a_beats": 0,
             "loop_a_tighten": False,
+            "tease_b_beats": 0,
             "hold_a_stem": "none",
             "exit_fx": "echo_out",
+            "trim_b_db": trim_b,
+            "blend_curve": "hard_swap",
         }
 
     if family == "vocal_bridge":
         ov = 32
         cue_out_a, cue_in_b = _pick_song_arc_cues(card_a, card_b, ov)
+        trim_b = _estimate_target_trim_b_db(card_a, card_b, cue_out_a, cue_in_b)
         return {
             "next_track_id": card_b.track_id,
             "transition_style": "stem_strip_blend",
@@ -112,19 +138,23 @@ def _build_plan_for_family(
             "cue_out_beat_prev": cue_out_a,
             "cue_in_beat_next": cue_in_b,
             "bass_swap_beat_frac": 0.50,
-            "hat_morph_end_frac": 0.40,
-            "harmony_strip_a_end_frac": 0.35,
-            "harmony_entry_b_start_frac": 0.25,
-            "vocal_entry_b_start_frac": 0.75,
+            "hat_morph_end_frac": 0.45,
+            "harmony_strip_a_end_frac": 0.45,
+            "harmony_entry_b_start_frac": 0.20,
+            "vocal_entry_b_start_frac": 0.72,
             "loop_a_beats": 0,
             "loop_a_tighten": False,
+            "tease_b_beats": 0,
             "hold_a_stem": "vocals",
             "exit_fx": "echo_out",
+            "trim_b_db": trim_b,
+            "blend_curve": "constant_energy",
         }
 
     if family == "extended_tease":
         ov = 48
         cue_out_a, cue_in_b = _pick_song_arc_cues(card_a, card_b, ov)
+        trim_b = _estimate_target_trim_b_db(card_a, card_b, cue_out_a, cue_in_b)
         return {
             "next_track_id": card_b.track_id,
             "transition_style": "stem_strip_blend",
@@ -132,56 +162,23 @@ def _build_plan_for_family(
             "cue_out_beat_prev": cue_out_a,
             "cue_in_beat_next": cue_in_b,
             "bass_swap_beat_frac": 0.65,
-            "hat_morph_end_frac": 0.50,
-            "harmony_strip_a_end_frac": 0.55,
+            "hat_morph_end_frac": 0.55,
+            "harmony_strip_a_end_frac": 0.60,
             "harmony_entry_b_start_frac": 0.15,
-            "vocal_entry_b_start_frac": 0.70,
+            "vocal_entry_b_start_frac": 0.68,
             "loop_a_beats": 0,
             "loop_a_tighten": False,
+            "tease_b_beats": 8,
             "hold_a_stem": "none",
-            "exit_fx": "none",
-            "dsl_program": CDJProgram.model_validate({
-                "name": "extended_tease",
-                "overlap_beats": ov,
-                "deck_a": {
-                    "drums_low": [{"beat": 0, "gain": 1.0}, {"beat": 31, "gain": 1.0}, {"beat": 32, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
-                    "drums_mid": [{"beat": 0, "gain": 1.0}, {"beat": 24, "gain": 0.85}, {"beat": 32, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
-                    "drums_high": [{"beat": 0, "gain": 1.0}, {"beat": 20, "gain": 0.5}, {"beat": 32, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
-                    "bass": [{"beat": 0, "gain": 1.0}, {"beat": 31, "gain": 1.0}, {"beat": 32, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
-                    "other": [{"beat": 0, "gain": 1.0}, {"beat": 28, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
-                    "vocals": [{"beat": 0, "gain": 1.0}, {"beat": 20, "gain": 0.0}, {"beat": ov, "gain": 0.0}],
-                },
-                "deck_b": {
-                    "drums_low": [{"beat": 0, "gain": 0.0}, {"beat": 31, "gain": 0.0}, {"beat": 32, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
-                    "drums_mid": [{"beat": 0, "gain": 0.0}, {"beat": 16, "gain": 0.45}, {"beat": 32, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
-                    "drums_high": [{"beat": 0, "gain": 0.0}, {"beat": 8, "gain": 0.65}, {"beat": 24, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
-                    "bass": [{"beat": 0, "gain": 0.0}, {"beat": 31, "gain": 0.0}, {"beat": 32, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
-                    "other": [{"beat": 0, "gain": 0.0}, {"beat": 8, "gain": 0.50}, {"beat": 28, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
-                    "vocals": [{"beat": 0, "gain": 0.0}, {"beat": 32, "gain": 0.0}, {"beat": 36, "gain": 1.0}, {"beat": ov, "gain": 1.0}],
-                    "loop": {
-                        "start_beat": 0,
-                        "end_beat": 24,
-                        "length_beats": 8,
-                        "tighten": False,
-                    },
-                },
-                "fx": [
-                    {
-                        "deck": "a",
-                        "stem": "other",
-                        "fx_type": "hpf_sweep",
-                        "start_beat": 16,
-                        "end_beat": 28,
-                        "start_hz": 180.0,
-                        "end_hz": 2400.0,
-                    }
-                ],
-            }).model_dump(),
+            "exit_fx": "hpf_sweep",
+            "trim_b_db": trim_b,
+            "blend_curve": "constant_energy",
         }
 
     if family == "loop_tighten_fx":
         ov = 32
         cue_out_a, cue_in_b = _pick_song_arc_cues(card_a, card_b, ov)
+        trim_b = _estimate_target_trim_b_db(card_a, card_b, cue_out_a, cue_in_b)
         return {
             "next_track_id": card_b.track_id,
             "transition_style": "stem_strip_blend",
@@ -190,18 +187,22 @@ def _build_plan_for_family(
             "cue_in_beat_next": cue_in_b,
             "bass_swap_beat_frac": 0.55,
             "hat_morph_end_frac": 0.45,
-            "harmony_strip_a_end_frac": 0.40,
+            "harmony_strip_a_end_frac": 0.45,
             "harmony_entry_b_start_frac": 0.20,
             "vocal_entry_b_start_frac": 0.60,
             "loop_a_beats": 8,
             "loop_a_tighten": True,
+            "tease_b_beats": 0,
             "hold_a_stem": "loop_all",
             "exit_fx": "hpf_echo_out",
+            "trim_b_db": trim_b,
+            "blend_curve": "constant_energy",
         }
 
     # Default: progressive_morph (pure 3-band progressive drum morph, NO loop, NO FX)
     ov = 32
     cue_out_a, cue_in_b = _pick_song_arc_cues(card_a, card_b, ov)
+    trim_b = _estimate_target_trim_b_db(card_a, card_b, cue_out_a, cue_in_b)
     return {
         "next_track_id": card_b.track_id,
         "transition_style": "stem_strip_blend",
@@ -210,13 +211,16 @@ def _build_plan_for_family(
         "cue_in_beat_next": cue_in_b,
         "bass_swap_beat_frac": 0.50,
         "hat_morph_end_frac": 0.45,
-        "harmony_strip_a_end_frac": 0.40,
-        "harmony_entry_b_start_frac": 0.20,
+        "harmony_strip_a_end_frac": 0.50,
+        "harmony_entry_b_start_frac": 0.18,
         "vocal_entry_b_start_frac": 0.60,
         "loop_a_beats": 0,
         "loop_a_tighten": False,
+        "tease_b_beats": 0,
         "hold_a_stem": "none",
         "exit_fx": "none",
+        "trim_b_db": trim_b,
+        "blend_curve": "constant_energy",
     }
 
 
@@ -364,8 +368,8 @@ def build_v5_sft_dataset(
 
 
 def run_v5_sft(
-    out_dir: Path = Path("data/stage1/runs/base_dj_v5_1_sft"),
-    save_name: str = "ai-dj-base-dj-v5-1-sft",
+    out_dir: Path = Path("data/stage1/runs/base_dj_v5_2_sft"),
+    save_name: str = "ai-dj-base-dj-v5-2-sft",
     clip_sec: float = 8.0,
     epochs: int = 2,
     batch_size: int = 8,
@@ -446,7 +450,7 @@ def run_v5_full() -> dict:
     sft_summary = run_v5_sft()
     grpo_cfg = GRPOConfig(
         cards_jsonl=Path("data/stage1/house_pool/train_cards.jsonl"),
-        out_dir=Path("data/stage1/runs/base_dj_v5_1_grpo"),
+        out_dir=Path("data/stage1/runs/base_dj_v5_2_grpo"),
         base_model=BASE_MODEL,
         sft_state_checkpoint=sft_summary["state_checkpoint"],
         lora_rank=32,
@@ -459,11 +463,11 @@ def run_v5_full() -> dict:
         clip_sec=8.0,
         learning_rate=1.0e-5,
         temperature=0.85,
-        max_tokens=640,
+        max_tokens=384,
         render_sr=22050,
         render_workers=6,
-        seed=251,
-        save_name="ai-dj-base-dj-v5-1",
+        seed=252,
+        save_name="ai-dj-base-dj-v5-2",
         min_local_stability=0.70,
     )
     grpo_summary = run_tinker_grpo(grpo_cfg)

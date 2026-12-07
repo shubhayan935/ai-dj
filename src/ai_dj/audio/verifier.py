@@ -24,6 +24,7 @@ class QAThresholds(BaseModel):
     max_low_band_excess_db: float = 1.6
     max_drum_clash_ratio: float = 1.38
     max_step_rms_db: float = 4.5
+    max_energy_dip_db: float = 5.5
     max_tempo_stretch_pct: float = 8.0
 
 
@@ -49,6 +50,8 @@ class TransitionQAReport(BaseModel):
     has_drum_clash: bool = False
     max_step_rms_db: float = 0.0
     has_sudden_jump: bool = False
+    mid_transition_dip_db: float = 0.0
+    has_energy_dip: bool = False
     tempo_stretch_pct: float
     excessive_stretch: bool
     camelot_dist: int
@@ -281,6 +284,25 @@ def verify_transition(
     )
     has_sudden_jump = (not is_quick_cut) and max_step_rms_db > cfg.max_step_rms_db
 
+    # 6d. Mid-transition 1-second energy crater check (penalizes hollow crossfade dips)
+    win_1s = max(512, int(1.0 * sr))
+    pre_rms_db = 20.0 * float(np.log10(np.sqrt(np.mean(pre_seg**2)) + 1e-9)) if pre_seg.size else -60.0
+    post_rms_db = 20.0 * float(np.log10(np.sqrt(np.mean(post_seg**2)) + 1e-9)) if post_seg.size else -60.0
+    ref_floor_db = min(pre_rms_db, post_rms_db)
+    ov_1s_rms: list[float] = []
+    if ov_seg.shape[-1] >= win_1s:
+        hop_1s = max(256, win_1s // 2)
+        for pos in range(0, ov_seg.shape[-1] - win_1s + 1, hop_1s):
+            seg_1s = ov_seg[..., pos : pos + win_1s]
+            ov_1s_rms.append(20.0 * float(np.log10(np.sqrt(np.mean(seg_1s**2)) + 1e-9)))
+    min_ov_1s_db = min(ov_1s_rms) if ov_1s_rms else ref_floor_db
+    mid_transition_dip_db = round(max(0.0, ref_floor_db - min_ov_1s_db), 2)
+    has_energy_dip = (
+        (not is_quick_cut)
+        and spec.blend_curve != "dip_to_breakdown"
+        and mid_transition_dip_db > cfg.max_energy_dip_db
+    )
+
     # 7. Tempo stretch & harmonic compatibility
     excessive_stretch = render.tempo_stretch_pct > cfg.max_tempo_stretch_pct
     c_dist = camelot_distance(card_a.camelot, card_b.camelot)
@@ -317,6 +339,8 @@ def verify_transition(
         defects.append("drum_clash")
     if has_sudden_jump:
         defects.append("sudden_jump")
+    if has_energy_dip:
+        defects.append("energy_dip")
     if excessive_stretch:
         defects.append("excessive_stretch")
     if psycho is not None:
@@ -340,6 +364,8 @@ def verify_transition(
         reward -= 0.15
     if has_sudden_jump:
         reward -= 0.20
+    if has_energy_dip:
+        reward -= 0.15
     if not phrase_aligned:
         reward -= 0.10
     if excessive_stretch:
@@ -374,6 +400,8 @@ def verify_transition(
         has_drum_clash=has_drum_clash,
         max_step_rms_db=max_step_rms_db,
         has_sudden_jump=has_sudden_jump,
+        mid_transition_dip_db=mid_transition_dip_db,
+        has_energy_dip=has_energy_dip,
         tempo_stretch_pct=render.tempo_stretch_pct,
         excessive_stretch=excessive_stretch,
         camelot_dist=c_dist,

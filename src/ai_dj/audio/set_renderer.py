@@ -241,26 +241,38 @@ def render_continuous_set(
     # Track the exact sample cursor where the current track's solo body begins
     first_card = master_cards[steps[0].card_a.track_id]
     cur_start_sample = max(0, int(round(first_card.beat_times[0] * sr)) - int(0.04 * sr))
+    pending_trim_gain = 1.0  # DJ channel-trim carried from previous overlap into Track A's solo
 
     for i, step in enumerate(steps):
         ma = master_cards[step.card_a.track_id]
         mb = master_cards[step.card_b.track_id]
         audio_a = master_audio[ma.track_id]
 
-        # Render transition on master-tempo tracks (rate == 1.0 & pre-normalized -> zero jump!)
+        # Exact sample in Track A where the overlap begins
+        cue_a_idx = min(max(0, step.spec.cue_out_beat_a), len(ma.beat_times) - 1)
+        ov_start_a_sample = int(round(ma.beat_times[cue_a_idx] * sr))
+
+        # Model-controlled incoming channel trim (ramped back to 0 dB over 16 beats of solo body)
+        trim_db = float(step.spec.trim_b_db)
+        trim_b_gain = float(10.0 ** (trim_db / 20.0)) if abs(trim_db) > 0.05 else 1.0
+
+        # Render transition on master-tempo tracks (rate == 1.0; render_transition applies trim_b_db)
         spec_m = step.spec.model_copy(
             update={"context_beats": 4, "target_lufs": target_lufs, "normalize_segments": False}
         )
         res = render_transition(ma, mb, spec_m, use_demucs=use_demucs, sr=sr)
         qa: TransitionQAReport = verify_transition(res, ma, mb, spec_m)
 
-        # Exact sample in Track A where the overlap begins
-        cue_a_idx = min(max(0, spec_m.cue_out_beat_a), len(ma.beat_times) - 1)
-        ov_start_a_sample = int(round(ma.beat_times[cue_a_idx] * sr))
-
         # 1. Continuous solo body of Track A up to exact overlap start sample
         if ov_start_a_sample > cur_start_sample:
             solo_a = audio_a[:, cur_start_sample:ov_start_a_sample].copy()
+            # Smoothly ride previous transition's channel trim back to 1.0 over first 16 beats
+            if abs(pending_trim_gain - 1.0) > 1e-3:
+                ramp_n = min(int(round(16 * beat_dur * sr)), solo_a.shape[1])
+                if ramp_n > 2:
+                    w = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, ramp_n, dtype=np.float32)))
+                    curve = pending_trim_gain * (1.0 - w) + 1.0 * w
+                    solo_a[:, :ramp_n] *= curve[None, :]
             if i == 0:
                 fi = min(int(0.35 * sr), solo_a.shape[1] // 4)
                 if fi > 2:
@@ -273,6 +285,7 @@ def render_continuous_set(
                 "dur_sec": round(solo_a.shape[1] / sr, 1),
             })
             cursor_sec += solo_a.shape[1] / sr
+        pending_trim_gain = trim_b_gain
 
         # 2. Exact overlap slice from render_transition (no duplicate pre/post!)
         mix_st = _to_stereo(res.mix)
@@ -286,8 +299,11 @@ def render_continuous_set(
             "style": spec_m.transition_style,
             "overlap_beats": spec_m.overlap_beats,
             "loop_a_beats": spec_m.loop_a_beats,
+            "tease_b_beats": spec_m.tease_b_beats,
             "hold_a_stem": spec_m.hold_a_stem,
             "exit_fx": spec_m.exit_fx,
+            "trim_b_db": spec_m.trim_b_db,
+            "blend_curve": spec_m.blend_curve,
         })
         cursor_sec += ov_audio.shape[1] / sr
 
@@ -318,6 +334,12 @@ def render_continuous_set(
     outro_end = min(last_audio.shape[1], cur_start_sample + outro_len)
     if outro_end > cur_start_sample:
         outro = last_audio[:, cur_start_sample:outro_end].copy()
+        if abs(pending_trim_gain - 1.0) > 1e-3:
+            ramp_n = min(int(round(16 * beat_dur * sr)), outro.shape[1])
+            if ramp_n > 2:
+                w = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, ramp_n, dtype=np.float32)))
+                curve = pending_trim_gain * (1.0 - w) + 1.0 * w
+                outro[:, :ramp_n] *= curve[None, :]
         fo = min(int(4.0 * sr), outro.shape[1] // 3)
         if fo > 2:
             outro[:, -fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[None, :]

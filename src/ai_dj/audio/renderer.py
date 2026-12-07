@@ -42,11 +42,15 @@ class RenderSpec(BaseModel):
     harmony_strip_a_end_frac: float | None = Field(default=None, ge=0.15, le=0.95)
     harmony_entry_b_start_frac: float | None = Field(default=None, ge=0.05, le=0.85)
     vocal_entry_b_start_frac: float | None = Field(default=None, ge=0.15, le=0.90)
-    # Real CDJ deck primitives: Deck A beat-exact loop, stem-hold phrasing, and exit FX
+    # Real CDJ deck primitives: Deck A beat-exact loop, Deck B tease loop, stem-hold, exit FX,
+    # and model-controlled incoming channel trim + blend energy profile.
     loop_a_beats: int = Field(default=0, ge=0, le=32)
     loop_a_tighten: bool = False
+    tease_b_beats: int = Field(default=0, ge=0, le=16)
     hold_a_stem: Literal["none", "vocals", "harmony", "loop_all"] = "none"
     exit_fx: Literal["none", "hpf_sweep", "echo_out", "hpf_echo_out"] = "none"
+    trim_b_db: float = Field(default=0.0, ge=-3.0, le=4.0)
+    blend_curve: Literal["constant_energy", "dip_to_breakdown", "hard_swap"] = "constant_energy"
     # Optional composable beat-indexed CDJ DSL program (overrides fixed transition styles)
     dsl_program: CDJProgram | None = None
     context_beats: int = Field(default=16, ge=4, le=32)
@@ -299,30 +303,113 @@ def _apply_beat_synced_echo_out(
     return (dry + wet.astype(np.float32)).astype(np.float32)
 
 
+def _beat_folded_kick_phase_shift(
+    low_a: np.ndarray,
+    low_b_full: np.ndarray,
+    sr: int,
+    bpm: float,
+    hop: int,
+) -> int:
+    """Align Deck B's <160 Hz kicks to Deck A modulo 1 beat when Track B enters on a quiet intro.
+
+    Because both decks are already at the same BPM and start at t=0, folding each deck's
+    strongest kick window modulo `beat_frames` recovers the exact beat-grid phase offset
+    even when Track B has zero kicks during the overlap itself.
+    """
+    beat_frames = max(4, int(round((60.0 / max(bpm, 60.0)) * sr / hop)))
+
+    def _strongest_window(sig: np.ndarray, win_sec: float = 6.0) -> tuple[np.ndarray, int]:
+        win_n = int(win_sec * sr)
+        if len(sig) <= win_n:
+            return sig, 0
+        step_n = int(1.0 * sr)
+        best_s, best_e = 0, -1.0
+        for s0 in range(0, len(sig) - win_n + 1, step_n):
+            e = float(np.sqrt(np.mean(sig[s0 : s0 + win_n] ** 2)))
+            if e > best_e:
+                best_e, best_s = e, s0
+        return sig[best_s : best_s + win_n], best_s
+
+    wa, off_a = _strongest_window(low_a)
+    wb, off_b = _strongest_window(low_b_full)
+    if float(np.sqrt(np.mean(wa**2))) < 0.015 or float(np.sqrt(np.mean(wb**2))) < 0.015:
+        return 0
+
+    env_a = librosa.onset.onset_strength(y=wa, sr=sr, hop_length=hop)
+    env_b = librosa.onset.onset_strength(y=wb, sr=sr, hop_length=hop)
+    if len(env_a) < beat_frames * 2 or len(env_b) < beat_frames * 2:
+        return 0
+
+    # Fold each onset envelope into a single beat-period profile anchored to t=0 using exact
+    # floating-point sample period (avoids integer-frame rounding drift over late offsets).
+    beat_sec = 60.0 / max(bpm, 60.0)
+    beat_samp_f = beat_sec * sr
+    prof_a = np.zeros(beat_frames, dtype=np.float64)
+    prof_b = np.zeros(beat_frames, dtype=np.float64)
+    for i, val in enumerate(env_a):
+        phase = ((off_a + i * hop) % beat_samp_f) / beat_samp_f
+        prof_a[int(round(phase * beat_frames)) % beat_frames] += float(val)
+    for i, val in enumerate(env_b):
+        phase = ((off_b + i * hop) % beat_samp_f) / beat_samp_f
+        prof_b[int(round(phase * beat_frames)) % beat_frames] += float(val)
+
+    pa = prof_a - np.mean(prof_a)
+    pb = prof_b - np.mean(prof_b)
+    denom = float(np.linalg.norm(pa) * np.linalg.norm(pb))
+    if denom < 1e-8:
+        return 0
+
+    half_beat = beat_frames // 2
+    best_lag = 0
+    best_score = -1e9
+    best_corr = 0.0
+    for lag in range(-half_beat, half_beat + 1):
+        shifted_b = np.roll(pb, lag)
+        corr = float(np.dot(pa, shifted_b))
+        prior = 1.0 - 0.08 * (abs(lag) / float(max(1, half_beat)))
+        if corr * prior > best_score:
+            best_score = corr * prior
+            best_lag = lag
+            best_corr = corr
+    if (best_corr / denom) < 0.25:
+        return 0
+    return int(best_lag * hop)
+
+
 def _phase_align_shift_samples(
     ov_a_mono: np.ndarray,
     ov_b_mono: np.ndarray,
     sr: int,
     bpm: float,
+    *,
+    full_b_mono: np.ndarray | None = None,
 ) -> int:
     """Find sample shift in [-half_beat, +half_beat] that locks Track B's <160 Hz kicks to A."""
     hop = 256 if sr <= 24000 else 512
 
     # Low-pass below 160 Hz only when BOTH decks have low-end kick energy so we never
     # correlate Track A's kicks against Track B's offbeat high-frequency hats.
-    def _lowpass_kick(sig: np.ndarray) -> np.ndarray | None:
+    def _lowpass_kick(sig: np.ndarray, min_rms: float = 0.012) -> np.ndarray | None:
         if len(sig) < 256:
             return None
         sos = butter(4, min(160.0 / (0.5 * sr), 0.9), btype="lowpass", output="sos")
         low = sosfiltfilt(sos, sig.astype(np.float64)).astype(np.float32)
-        return low if float(np.sqrt(np.mean(low**2))) >= 0.012 else None
+        return low if float(np.sqrt(np.mean(low**2))) >= min_rms else None
 
     low_a = _lowpass_kick(ov_a_mono)
-    low_b = _lowpass_kick(ov_b_mono)
-    if low_a is None or low_b is None:
-        # Kick-less vocal/breakdown intro or outro: trust MIR beat grid instead of
-        # locking Track A's kicks to Track B's offbeat vocal/hat transients.
+    if low_a is None:
         return 0
+    low_b = _lowpass_kick(ov_b_mono, min_rms=0.04)
+    if low_b is None:
+        # Quiet or kick-less intro on Track B: align using beat-folded kicks from Track B's
+        # full post-cue body (overlap + post) so Track B lands dead-on-beat when kicks enter.
+        if full_b_mono is not None and len(full_b_mono) > len(ov_b_mono):
+            low_b_full = _lowpass_kick(full_b_mono, min_rms=0.015)
+            if low_b_full is not None:
+                return _beat_folded_kick_phase_shift(low_a, low_b_full, sr, bpm, hop)
+        low_b = _lowpass_kick(ov_b_mono, min_rms=0.012)
+        if low_b is None:
+            return 0
     ka, kb = low_a, low_b
 
     # When the overlap is long (>8s), lock onto the strongest joint kick-energy 6s window
@@ -529,18 +616,19 @@ def render_transition(
     phase_corr_samples = 0
     if spec.inject_beat_shift_ms == 0.0:
         ov_a_m = _to_mono(ov_a_for_lock)
-        ov_b_lock_src = (
-            normalize_lufs(base_b, sr, spec.target_lufs)[:, :ov_n]
-            if spec.normalize_segments
-            else base_b[:, :ov_n]
+        base_b_norm = normalize_lufs(base_b, sr, spec.target_lufs) if spec.normalize_segments else base_b
+        ov_b_m = _to_mono(base_b_norm[:, :ov_n])
+        full_b_m = _to_mono(base_b_norm)
+        phase_corr_samples = _phase_align_shift_samples(
+            ov_a_m, ov_b_m, sr, card_a.bpm, full_b_mono=full_b_m
         )
-        ov_b_m = _to_mono(ov_b_lock_src)
-        phase_corr_samples = _phase_align_shift_samples(ov_a_m, ov_b_m, sr, card_a.bpm)
     inject_samples = int(round((spec.inject_beat_shift_ms / 1000.0) * sr))
     total_shift = -lead_in_stretched + phase_corr_samples + inject_samples
     seg_b_full = _shift_signal(stretched_b, total_shift, ov_n + post_n)
     if spec.normalize_segments:
         seg_b_full = normalize_lufs(seg_b_full, sr, spec.target_lufs)
+    if abs(spec.trim_b_db) > 0.05:
+        seg_b_full = (seg_b_full * float(10.0 ** (spec.trim_b_db / 20.0))).astype(np.float32)
 
     # Split overlap segments into 3 zero-phase EQ bands
     ov_a = seg_a_full[:, pre_n : pre_n + ov_n]
@@ -548,6 +636,25 @@ def render_transition(
     if spec.dsl_program is not None and spec.dsl_program.deck_b.loop is not None:
         ov_b = apply_deck_loop(ov_b, spec.dsl_program.deck_b.loop, sr, beat_dur_a)
         seg_b_full[:, :ov_n] = ov_b
+    elif spec.tease_b_beats in (4, 8, 16) and spec.tease_b_beats * 2 < spec.overlap_beats:
+        # Deck B early rhythmic/vocal tease loop across the first half of overlap, then
+        # release right onto Track B's natural bar-aligned continuation (preserves timeline cursor).
+        tease_n = max(512, int(round(spec.tease_b_beats * beat_dur_a * sr)))
+        n_reps = max(2, int(round(spec.bass_swap_beat_frac * spec.overlap_beats)) // spec.tease_b_beats)
+        tease_end_n = min(ov_n - tease_n, n_reps * tease_n)
+        if tease_end_n >= tease_n * 2:
+            looped_part = _build_beat_exact_loop(ov_b, tease_n, tease_end_n, sr, tighten=False)
+            ov_b_teased = ov_b.copy()
+            xf = min(int(round(0.015 * sr)), tease_n // 8)
+            ov_b_teased[:, : tease_end_n - xf] = looped_part[:, : tease_end_n - xf]
+            if xf > 2:
+                f = np.linspace(0.0, 1.0, xf, dtype=np.float32)[None, :]
+                ov_b_teased[:, tease_end_n - xf : tease_end_n] = (
+                    looped_part[:, tease_end_n - xf : tease_end_n] * (1.0 - f)
+                    + ov_b[:, tease_end_n - xf : tease_end_n] * f
+                )
+            ov_b = ov_b_teased
+            seg_b_full[:, :ov_n] = ov_b
     low_a, mid_a, high_a = split_three_band(ov_a, sr)
     low_b, mid_b, high_b = split_three_band(ov_b, sr)
 
@@ -696,37 +803,66 @@ def render_transition(
             )
             swap_frac = max(0.25, min(0.75, swap_beat / float(max(spec.overlap_beats, 1))))
 
+            # Real-DJ constant-energy handoff: when blend_curve == "constant_energy", never kill
+            # Deck A's kick/bass into an empty kick-less Deck B intro. Keep Deck A's groove driving
+            # until the bar where Deck B's low-end actually arrives (or exit gently near the end).
+            eff_swap_frac = swap_frac
+            if spec.blend_curve == "constant_energy":
+                a_low_ref = float(np.sqrt(np.mean((da_low + stems_a["bass"]) ** 2)) + 1e-9)
+                b_low_sig = db_low + stems_b["bass"]
+                win_2b = max(256, int(round(2.0 * beat_dur_a * sr)))
+                swap_s = int(round(swap_frac * ov_n))
+                b_at_swap = float(
+                    np.sqrt(np.mean(b_low_sig[:, swap_s : min(ov_n, swap_s + win_2b)] ** 2))
+                )
+                if b_at_swap < 0.35 * a_low_ref:
+                    found_frac: float | None = None
+                    for pos in range(swap_s, max(swap_s + 1, ov_n - win_2b + 1), win_2b):
+                        e_b = float(np.sqrt(np.mean(b_low_sig[:, pos : pos + win_2b] ** 2)))
+                        if e_b >= 0.35 * a_low_ref:
+                            found_frac = pos / float(max(ov_n, 1))
+                            break
+                    eff_swap_frac = min(0.93, found_frac) if found_frac is not None else 0.93
+
             # Stage 1: Hi-hats / top groove (>4 kHz) glide from A -> B first
             hat_end = (
                 float(spec.hat_morph_end_frac)
                 if spec.hat_morph_end_frac is not None
-                else max(0.20, swap_frac)
+                else max(0.20, eff_swap_frac)
             )
+            if spec.blend_curve == "constant_energy":
+                hat_end = max(hat_end, eff_swap_frac)
             s_d_hi = _smoothstep(t / max(0.15, hat_end))
             g_a_d_hi = np.cos(0.5 * np.pi * s_d_hi)
             g_b_d_hi = np.sin(0.5 * np.pi * s_d_hi)
 
-            # Stage 2: Claps / snares (180-4000 Hz) morph smoothly across the midpoint
+            # Stage 2: Claps / snares (180-4000 Hz) morph smoothly across the effective swap
             mid_start = (
                 float(spec.clap_morph_start_frac)
                 if spec.clap_morph_start_frac is not None
-                else max(0.08, swap_frac - 0.22)
+                else max(0.08, eff_swap_frac - 0.22)
             )
             mid_end = (
                 float(spec.clap_morph_end_frac)
                 if spec.clap_morph_end_frac is not None
-                else min(0.92, mid_start + 0.34)
+                else min(0.94, mid_start + 0.34)
             )
+            if spec.blend_curve == "constant_energy" and eff_swap_frac > swap_frac + 0.05:
+                mid_start = max(mid_start, eff_swap_frac - 0.20)
+                mid_end = min(0.96, max(mid_end, eff_swap_frac + 0.08))
             mid_dur = max(0.15, mid_end - mid_start)
             s_d_mid = _smoothstep((t - mid_start) / mid_dur)
             g_a_d_mid = np.cos(0.5 * np.pi * s_d_mid)
             g_b_d_mid = np.sin(0.5 * np.pi * s_d_mid)
 
-            # Stage 3: Kick (<180 Hz) swaps cleanly over 1 beat right on the quantized downbeat
-            kick_w = max(0.025, min(0.08, beat_dur_a / max(ov_sec, 1e-3)))
-            s_d_low = _smoothstep((t - (swap_frac - kick_w / 2.0)) / kick_w)
+            # Stage 3: Kick (<180 Hz) swaps cleanly on the effective downbeat (2-beat glide if
+            # exiting into a kick-less breakdown at eff_swap_frac >= 0.85)
+            kick_beats = 2.0 if (spec.blend_curve == "constant_energy" and eff_swap_frac >= 0.85) else 1.0
+            kick_w = max(0.025, min(0.16, (kick_beats * beat_dur_a) / max(ov_sec, 1e-3)))
+            s_d_low = _smoothstep((t - (eff_swap_frac - kick_w / 2.0)) / kick_w)
             g_a_d_low = np.cos(0.5 * np.pi * s_d_low)
             g_b_d_low = np.sin(0.5 * np.pi * s_d_low)
+            swap_frac = eff_swap_frac
 
             a_d = da_low * g_a_d_low + da_mid * g_a_d_mid + da_hi * g_a_d_hi
             b_d = db_low * g_b_d_low + db_mid * g_b_d_mid + db_hi * g_b_d_hi
@@ -766,13 +902,19 @@ def render_transition(
                 else:
                     g_a_bass = g_a_d_low
                     g_b_bass = g_b_d_low
-                voc_a_end = max(0.12, min(a_out, swap_frac - 0.06))
+                voc_a_end = max(0.18, min(max(a_out, 0.35), swap_frac + 0.04))
                 g_a_voc = np.cos(0.5 * np.pi * _smoothstep(t / voc_a_end))
                 g_b_voc = np.sin(
-                    0.5 * np.pi * _smoothstep((t - v_in) / max(0.15, 0.92 - v_in))
+                    0.5 * np.pi * _smoothstep((t - v_in) / max(0.15, 0.90 - v_in))
                 )
-                g_a_oth = np.cos(0.5 * np.pi * _smoothstep(t / max(0.15, a_out)))
-                g_b_oth = np.sin(0.5 * np.pi * _smoothstep((t - b_in) / max(0.15, 0.88 - b_in)))
+                # Keep harmonic overlap full-bodied on compatible keys so energy never dips mid-blend
+                oth_a_end = (
+                    max(a_out, min(0.92, max(b_in + 0.30, swap_frac + 0.10)))
+                    if cam_dist <= 2
+                    else max(0.20, a_out)
+                )
+                g_a_oth = np.cos(0.5 * np.pi * _smoothstep(t / oth_a_end))
+                g_b_oth = np.sin(0.5 * np.pi * _smoothstep((t - b_in) / max(0.15, 0.80 - b_in)))
             elif cam_dist >= 3:
                 # Key-aware DRUM-BRIDGE (distant keys like 1A -> 5A):
                 # Strip Track A harmony + bass to 0% before Track B melody enters
@@ -813,7 +955,7 @@ def render_transition(
             # Real CDJ stem-hold + phrase-downbeat exit FX (breaks monotonic crossfade)
             if spec.hold_a_stem != "none" or spec.exit_fx != "none":
                 cut_frac = min(0.88, max(swap_frac + 0.12, 0.75))
-                cut_w = max(0.02, beat_dur_a / max(ov_sec, 1e-3))
+                cut_w = max(0.04, 2.0 * beat_dur_a / max(ov_sec, 1e-3))
                 if spec.hold_a_stem == "vocals":
                     # Hold Track A's vocals at 100% over B's drum morph until phrase cutover
                     v_src = stems_a["vocals"].astype(np.float32)

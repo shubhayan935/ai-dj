@@ -189,3 +189,45 @@ def test_phase5_sections_pair_tasks_and_audio_native_messages(tmp_path: Path) ->
     assert len(msgs) == 2 and msgs[1]["role"] == "user"
     audio_parts = [p for p in msgs[1]["content"] if p.get("type") == "input_audio"]
     assert len(audio_parts) == len(clips) and len(clips) >= 2
+
+
+def test_parse_and_classify_v52_model_controls() -> None:
+    """Verify trim_b_db, blend_curve, and tease_b_beats parse and classify accurately."""
+    import json
+    from ai_dj.rl.grpo_env import classify_move_family, parse_creative_plan
+
+    raw = json.dumps(
+        {
+            "next_track_id": "t2",
+            "transition_style": "stem_strip_blend",
+            "overlap_beats": 48,
+            "cue_out_beat_prev": 128,
+            "cue_in_beat_next": 16,
+            "bass_swap_beat_frac": 0.65,
+            "tease_b_beats": 8,
+            "trim_b_db": 2.5,
+            "blend_curve": "constant_energy",
+        }
+    )
+    plan, err = parse_creative_plan(raw, {"t2"})
+    assert err is None and plan is not None
+    assert plan.tease_b_beats == 8
+    assert plan.trim_b_db == 2.5
+    assert plan.blend_curve == "constant_energy"
+    assert classify_move_family(plan) == "extended_tease"
+
+    # Unrendered tease (tease_b_beats * 2 >= overlap_beats) must not be credited as extended_tease
+    raw_short = json.dumps(
+        {
+            "next_track_id": "t2",
+            "transition_style": "stem_strip_blend",
+            "overlap_beats": 16,
+            "cue_out_beat_prev": 128,
+            "cue_in_beat_next": 16,
+            "tease_b_beats": 8,
+        }
+    )
+    plan_short, err2 = parse_creative_plan(raw_short, {"t2"})
+    assert err2 is None and plan_short is not None
+    assert classify_move_family(plan_short) == "progressive_morph"
+

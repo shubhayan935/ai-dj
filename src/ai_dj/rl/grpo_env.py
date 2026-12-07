@@ -77,7 +77,9 @@ def classify_move_family(plan: CreativeMixPlan) -> str:
     """Classify a parsed CreativeMixPlan into one of the 5 real-DJ move families."""
     if plan.transition_style == "quick_cut" and plan.overlap_beats <= 16:
         return "drop_swap_cut"
-    if plan.dsl_program is not None and plan.dsl_program.deck_b.loop is not None:
+    if (
+        plan.tease_b_beats in (4, 8, 16) and plan.tease_b_beats * 2 < plan.overlap_beats
+    ) or (plan.dsl_program is not None and plan.dsl_program.deck_b.loop is not None):
         return "extended_tease"
     if plan.transition_style == "stem_strip_blend" and plan.hold_a_stem in ("vocals", "harmony"):
         return "vocal_bridge"
@@ -104,8 +106,11 @@ class CreativeMixPlan:
     vocal_entry_b_start_frac: float | None = None
     loop_a_beats: int = 0
     loop_a_tighten: bool = False
+    tease_b_beats: int = 0
     hold_a_stem: Literal["none", "vocals", "harmony", "loop_all"] = "none"
     exit_fx: Literal["none", "hpf_sweep", "echo_out", "hpf_echo_out"] = "none"
+    trim_b_db: float = 0.0
+    blend_curve: Literal["constant_energy", "dip_to_breakdown", "hard_swap"] = "constant_energy"
     dsl_program: CDJProgram | None = None
 
 
@@ -390,6 +395,26 @@ def parse_creative_plan(
     raw_fx = str(obj.get("exit_fx", "none") or "none").strip().lower()
     exit_fx = raw_fx if raw_fx in ("none", "hpf_sweep", "echo_out", "hpf_echo_out") else "none"
 
+    raw_tease = obj.get("tease_b_beats", 0)
+    try:
+        tease_b = int(raw_tease) if raw_tease is not None else 0
+    except (TypeError, ValueError):
+        tease_b = 0
+    tease_b = tease_b if tease_b in (0, 4, 8, 16) else 0
+
+    raw_trim = obj.get("trim_b_db", 0.0)
+    try:
+        trim_b = round(min(4.0, max(-3.0, float(raw_trim))), 2) if raw_trim is not None else 0.0
+    except (TypeError, ValueError):
+        trim_b = 0.0
+
+    raw_curve = str(obj.get("blend_curve", "constant_energy") or "constant_energy").strip().lower()
+    blend_curve = (
+        raw_curve
+        if raw_curve in ("constant_energy", "dip_to_breakdown", "hard_swap")
+        else "constant_energy"
+    )
+
     dsl_prog: CDJProgram | None = None
     if isinstance(obj.get("dsl_program"), dict):
         try:
@@ -411,8 +436,11 @@ def parse_creative_plan(
             vocal_entry_b_start_frac=_opt_frac("vocal_entry_b_start_frac", 0.15, 0.90),
             loop_a_beats=loop_a,
             loop_a_tighten=loop_tighten,
+            tease_b_beats=tease_b,
             hold_a_stem=hold_a,  # type: ignore[arg-type]
             exit_fx=exit_fx,  # type: ignore[arg-type]
+            trim_b_db=trim_b,
+            blend_curve=blend_curve,  # type: ignore[arg-type]
             dsl_program=dsl_prog,
         ),
         None,
@@ -749,8 +777,11 @@ def score_creative_plan(
             vocal_entry_b_start_frac=plan.vocal_entry_b_start_frac,
             loop_a_beats=plan.loop_a_beats,
             loop_a_tighten=plan.loop_a_tighten,
+            tease_b_beats=plan.tease_b_beats,
             hold_a_stem=plan.hold_a_stem,
             exit_fx=plan.exit_fx,
+            trim_b_db=plan.trim_b_db,
+            blend_curve=plan.blend_curve,
             dsl_program=plan.dsl_program,
             context_beats=12,
         )
