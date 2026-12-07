@@ -78,12 +78,17 @@ def _pick_song_arc_cues(
 def _estimate_target_trim_b_db(
     card_a: AudioTrackCard, card_b: AudioTrackCard, cue_out_a: int, cue_in_b: int
 ) -> float:
-    """Compute realistic DJ channel-trim (+dB when Track B enters quieter than Track A)."""
+    """Compute realistic DJ channel-trim (+dB when Track B enters quieter than Track A).
+
+    Because each track is LUFS-normalized to the same target (-14 LUFS) while `sec.energy`
+    is scaled to each track's own peak RMS, divide by each track's `mean_energy` so the
+    cue levels are comparable across decks (relative to each track's normalized body).
+    """
     sec_a = _section_at_beat(card_a, cue_out_a)
     sec_b = _section_at_beat(card_b, cue_in_b)
-    ea = max(0.05, sec_a.energy if sec_a is not None else card_a.mean_energy)
-    eb = max(0.05, sec_b.energy if sec_b is not None else card_b.mean_energy)
-    ratio = ea / eb
+    rel_a = (sec_a.energy / max(0.05, card_a.mean_energy)) if sec_a is not None else 1.0
+    rel_b = (sec_b.energy / max(0.05, card_b.mean_energy)) if sec_b is not None else 1.0
+    ratio = max(0.2, rel_a) / max(0.2, rel_b)
     if ratio >= 1.6:
         raw_db = 2.5
     elif ratio >= 1.3:
