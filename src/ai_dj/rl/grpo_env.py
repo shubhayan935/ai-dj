@@ -79,7 +79,7 @@ def classify_move_family(plan: CreativeMixPlan) -> str:
         return "drop_swap_cut"
     if plan.dsl_program is not None and plan.dsl_program.deck_b.loop is not None:
         return "extended_tease"
-    if plan.hold_a_stem in ("vocals", "harmony"):
+    if plan.transition_style == "stem_strip_blend" and plan.hold_a_stem in ("vocals", "harmony"):
         return "vocal_bridge"
     if plan.loop_a_beats in (4, 8, 16) or (
         plan.dsl_program is not None and plan.dsl_program.deck_a.loop is not None
