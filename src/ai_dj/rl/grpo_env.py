@@ -46,9 +46,10 @@ GRPO_SYSTEM_PROMPT = (
     '- "stem_strip_blend": strip outgoing melody via HPSS when vocals or dense mids overlap.\n'
     '- "long_blend": 48-64 beat hypnotic blend when BPM/key/timbre match and vocals are low.\n'
     '- "quick_cut": short 8-beat handoff when BPM gap >5% or vocal clash is unavoidable.\n'
+    '- "beat_sync": true (default CDJ kick phase-lock) or false (freeform vocal/acapella cut).\n'
     "Respond with ONLY a single valid JSON object with keys in order: "
     '"next_track_id", "transition_style", "overlap_beats", '
-    '"cue_out_beat_prev", "cue_in_beat_next", "bass_swap_beat_frac".'
+    '"cue_out_beat_prev", "cue_in_beat_next", "bass_swap_beat_frac", "beat_sync".'
 )
 
 
