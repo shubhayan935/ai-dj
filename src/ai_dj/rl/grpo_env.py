@@ -61,6 +61,31 @@ class AudioTransitionTask:
     candidates: list[AudioTrackCard]
     set_phase: str = "peak"
     target_genres: tuple[str, ...] = ("electronic", "house", "trance")
+    recent_moves: tuple[str, ...] = ()
+
+
+MOVE_FAMILIES: tuple[str, ...] = (
+    "progressive_morph",
+    "vocal_bridge",
+    "extended_tease",
+    "loop_tighten_fx",
+    "drop_swap_cut",
+)
+
+
+def classify_move_family(plan: CreativeMixPlan) -> str:
+    """Classify a parsed CreativeMixPlan into one of the 5 real-DJ move families."""
+    if plan.transition_style == "quick_cut" or plan.overlap_beats <= 16:
+        return "drop_swap_cut"
+    if plan.dsl_program is not None and plan.dsl_program.deck_b.loop is not None:
+        return "extended_tease"
+    if plan.hold_a_stem in ("vocals", "harmony"):
+        return "vocal_bridge"
+    if plan.loop_a_beats in (4, 8, 16) or (
+        plan.dsl_program is not None and plan.dsl_program.deck_a.loop is not None
+    ):
+        return "loop_tighten_fx"
+    return "progressive_morph"
 
 
 @dataclass(frozen=True)
@@ -168,6 +193,8 @@ def build_audio_grpo_tasks(
 
         phase = phases[idx % len(phases)]
         genres = tuple(deck_a.genres[:3]) if deck_a.genres else ("electronic", "house")
+        hist_len = idx % 3  # 0, 1, or 2 recent moves so policy sees varied set-history contexts
+        recent = tuple(rng.sample(list(MOVE_FAMILIES), hist_len)) if hist_len > 0 else ()
         tasks.append(
             AudioTransitionTask(
                 task_id=f"audio-grpo-{idx:03d}",
@@ -175,6 +202,7 @@ def build_audio_grpo_tasks(
                 candidates=chosen,
                 set_phase=phase,
                 target_genres=genres,
+                recent_moves=recent,
             )
         )
     return tasks
@@ -258,6 +286,13 @@ def format_audio_grpo_prompt(task: AudioTransitionTask) -> str:
         f"- Genres: {', '.join(task.target_genres)}",
         f"- Target BPM: {a.bpm * 0.94:.1f}–{a.bpm * 1.06:.1f}",
         f"- Set Phase: {task.set_phase}",
+    ]
+    if task.recent_moves:
+        lines.append(
+            f"- Recent transition families (vary your technique; avoid repeating the last move): "
+            f"{', '.join(task.recent_moves)}"
+        )
+    lines.extend([
         "",
         "### Current Track (Deck A)",
         (
@@ -266,7 +301,7 @@ def format_audio_grpo_prompt(task: AudioTransitionTask) -> str:
             f"beats={len(a.beat_times)} | rec_outro_beat={a_outro} | "
             f"vocal_ratio={a.vocal_ratio:.2f} | energy={a.mean_energy:.2f}"
         ),
-    ]
+    ])
     a_tl = format_section_timeline(a, max_sections=12)
     if a_tl:
         lines.append(f"  Deck A sections: {a_tl}")
@@ -509,6 +544,7 @@ def _cdj_move_craft_score(
     deck_b: AudioTrackCard,
     plan: CreativeMixPlan,
     cam_dist: int,
+    recent_moves: tuple[str, ...] = (),
 ) -> float:
     """Audio-conditional CDJ move + song-arc reward (prevents loop mode collapse)."""
     # 1. Song-arc & phrase-landing score
@@ -562,47 +598,62 @@ def _cdj_move_craft_score(
         or (plan.dsl_program is not None and len(plan.dsl_program.fx) > 0)
     )
 
-    if a_voc >= 0.18 and b_voc < 0.18:
-        # Vocal A over instrumental B -> vocal hold / acapella bridge (NO loop clutter)
-        if plan.hold_a_stem == "vocals" and not used_loop_a:
-            move_score = 1.0 if used_fx else 0.90
-        elif used_tease_b:
-            move_score = 0.90
-        elif used_loop_a:
-            move_score = 0.50
+    family = classify_move_family(plan)
+    energy_lift = deck_b.mean_energy >= deck_a.mean_energy - 0.02
+
+    if a_voc >= 0.16 and b_voc < 0.22:
+        # Vocal A over groove/instrumental B -> vocal bridge or Deck B tease shines; loops still valid
+        if family == "vocal_bridge":
+            move_score = 1.0 if used_fx else 0.92
+        elif family == "extended_tease":
+            move_score = 0.95
+        elif family == "loop_tighten_fx":
+            move_score = 0.85 if used_fx else 0.75
         else:
-            move_score = 0.70
+            move_score = 0.72
     elif cam_dist >= 3 or bpm_gap > 0.045:
-        # Clashing keys or large BPM gap -> short drop-swap / quick_cut or clean echo-out
-        if plan.transition_style == "quick_cut" and plan.overlap_beats <= 16:
+        # Clashing keys or large BPM gap -> short drop-swap / quick_cut or tight loop+echo-out
+        if family == "drop_swap_cut":
             move_score = 1.0
+        elif family == "loop_tighten_fx" and used_fx and plan.overlap_beats <= 24:
+            move_score = 0.95
         elif used_fx and plan.overlap_beats <= 24:
-            move_score = 0.90
-        elif used_loop_a and plan.overlap_beats >= 32:
-            move_score = 0.45
+            move_score = 0.85
         else:
             move_score = 0.55
     elif cam_dist <= 1 and bpm_gap <= 0.03:
-        # Tight harmonic + BPM match -> straight 3-band drum morph OR extended Deck B tease
-        if used_tease_b and plan.overlap_beats >= 40:
+        # Tight harmonic + BPM match -> Deck B tease, 3-band morph, vocal bridge, OR loop+tighten buildup
+        if family == "extended_tease" and plan.overlap_beats >= 40:
             move_score = 1.0
-        elif plan.transition_style in ("stem_strip_blend", "bass_swap", "long_blend") and not used_loop_a and not used_fx:
-            move_score = 1.0
-        elif not used_loop_a:
-            move_score = 0.85
-        else:
-            # Penalize unnecessary Deck A looping when tracks already blend harmonically
-            move_score = 0.55
-    else:
-        # Moderate key shift (cam_dist == 2) -> loop+tighten+FX, filter sweep, or tease all fit well
-        if used_loop_a and used_fx:
-            move_score = 1.0
-        elif used_tease_b or plan.transition_style == "filter_sweep":
+        elif family == "loop_tighten_fx" and energy_lift:
+            move_score = 0.96 if used_fx else 0.88
+        elif family == "progressive_morph" and plan.transition_style in ("stem_strip_blend", "bass_swap", "long_blend"):
             move_score = 0.95
-        elif plan.transition_style == "stem_strip_blend":
+        elif family == "vocal_bridge":
+            move_score = 0.92
+        elif family == "loop_tighten_fx":
+            move_score = 0.88
+        else:
+            move_score = 0.75
+    else:
+        # Moderate key shift (cam_dist == 2) -> loop+tighten+FX, tease, vocal bridge, or filter sweep
+        if family == "loop_tighten_fx" and used_fx:
+            move_score = 1.0
+        elif family == "extended_tease" or plan.transition_style == "filter_sweep":
+            move_score = 0.95
+        elif family == "vocal_bridge":
+            move_score = 0.92
+        elif family == "progressive_morph":
             move_score = 0.85
         else:
-            move_score = 0.70
+            move_score = 0.72
+
+    # Set-level anti-repetition: discourage repeating the exact same move family back-to-back
+    if recent_moves:
+        if family == recent_moves[-1]:
+            move_score *= 0.45
+        elif len(recent_moves) >= 2 and family in recent_moves[-2:]:
+            move_score *= 0.75
 
     return 0.50 * arc_total + 0.50 * move_score
 
@@ -669,7 +720,9 @@ def score_creative_plan(
     )
     tech_fit = _creative_technique_fit(deck_a, deck_b, plan, stretch_abs, cam_dist, timbre_sim)
     sec_fit = _section_handoff_score(deck_a, deck_b, plan)
-    cdj_fit = _cdj_move_craft_score(deck_a, deck_b, plan, cam_dist)
+    cdj_fit = _cdj_move_craft_score(
+        deck_a, deck_b, plan, cam_dist, recent_moves=task.recent_moves
+    )
     craft_reward = 0.20 * (
         0.15 * phrase_overlap_ok
         + 0.15 * cue_bounds_ok

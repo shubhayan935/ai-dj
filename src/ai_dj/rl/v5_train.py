@@ -27,6 +27,7 @@ from ai_dj.audio.cdj_dsl import CDJProgram
 from ai_dj.audio.set_renderer import enforce_song_arc_cue_in, enforce_song_arc_cue_out
 from ai_dj.rl.audio_native import build_audio_native_messages
 from ai_dj.rl.grpo_env import (
+    MOVE_FAMILIES,
     AudioTransitionTask,
     _section_at_beat,
     load_electronic_track_cards,
@@ -304,12 +305,16 @@ def build_v5_sft_dataset(
         rng.shuffle(cands)
         fam = _select_family_for_pair(ca, cb, counts, rng)
         plan = _build_plan_for_family(fam, ca, cb)
+        other_fams = [f for f in MOVE_FAMILIES if f != fam]
+        hist_len = len(examples) % 3
+        recent = tuple(rng.sample(other_fams, hist_len)) if hist_len > 0 else ()
         task = AudioTransitionTask(
             task_id=f"friend_sft_{len(examples):03d}",
             deck_a=ca,
             candidates=cands,
             set_phase="peak",
             target_genres=("house", "electronic", "dance"),
+            recent_moves=recent,
         )
         bd = score_creative_plan(task, json.dumps(plan), render_audio=False)
         if bd.schema_valid:
@@ -338,12 +343,16 @@ def build_v5_sft_dataset(
         else:
             cands = [cb]
         plan = _build_plan_for_family(fam, ca, cb)
+        other_fams = [f for f in MOVE_FAMILIES if f != fam]
+        hist_len = len(examples) % 3
+        recent = tuple(rng.sample(other_fams, hist_len)) if hist_len > 0 else ()
         task = AudioTransitionTask(
             task_id=f"jam_sft_{len(examples):03d}",
             deck_a=ca,
             candidates=cands,
             set_phase=rng.choice(["warmup", "peak", "closing"]),
             target_genres=("house", "electronic"),
+            recent_moves=recent,
         )
         bd = score_creative_plan(task, json.dumps(plan), render_audio=False)
         if bd.schema_valid:
@@ -355,8 +364,8 @@ def build_v5_sft_dataset(
 
 
 def run_v5_sft(
-    out_dir: Path = Path("data/stage1/runs/base_dj_v5_sft"),
-    save_name: str = "ai-dj-base-dj-v5-sft",
+    out_dir: Path = Path("data/stage1/runs/base_dj_v5_1_sft"),
+    save_name: str = "ai-dj-base-dj-v5-1-sft",
     clip_sec: float = 8.0,
     epochs: int = 2,
     batch_size: int = 8,
@@ -437,7 +446,7 @@ def run_v5_full() -> dict:
     sft_summary = run_v5_sft()
     grpo_cfg = GRPOConfig(
         cards_jsonl=Path("data/stage1/house_pool/train_cards.jsonl"),
-        out_dir=Path("data/stage1/runs/base_dj_v5_grpo"),
+        out_dir=Path("data/stage1/runs/base_dj_v5_1_grpo"),
         base_model=BASE_MODEL,
         sft_state_checkpoint=sft_summary["state_checkpoint"],
         lora_rank=32,
@@ -450,11 +459,11 @@ def run_v5_full() -> dict:
         clip_sec=8.0,
         learning_rate=1.0e-5,
         temperature=0.85,
-        max_tokens=360,
+        max_tokens=640,
         render_sr=22050,
         render_workers=6,
-        seed=205,
-        save_name="ai-dj-base-dj-v5",
+        seed=251,
+        save_name="ai-dj-base-dj-v5-1",
         min_local_stability=0.70,
     )
     grpo_summary = run_tinker_grpo(grpo_cfg)
