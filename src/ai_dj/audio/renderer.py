@@ -327,12 +327,15 @@ def _beat_folded_kick_phase_shift(
     sr: int,
     bpm: float,
     hop: int,
+    *,
+    joint_window: bool = False,
 ) -> int | None:
     """Align Deck B's <160 Hz kicks to Deck A modulo 1 beat using direct kick RMS flux.
 
-    Because both decks are at the same BPM and start at t=0, folding each deck's strongest
-    kick window modulo the exact floating-point beat period recovers the sub-6ms beat-grid
-    phase offset even across quiet intros, breakdowns, or syncopated bars.
+    When `joint_window=True` (both decks active in the overlap), folds both decks over the
+    same simultaneous active-kick window so micro-drift cannot misalign the actual blend.
+    When `joint_window=False` (kick-less intro fallback on Deck B), folds each deck's
+    strongest kick window modulo the exact floating-point beat period.
     Returns None if no confident kick phase estimate can be formed.
     """
     beat_sec = 60.0 / max(bpm, 60.0)
@@ -351,8 +354,27 @@ def _beat_folded_kick_phase_shift(
                 best_e, best_s = e, s0
         return sig[best_s : best_s + win_n], best_s
 
-    wa, off_a = _strongest_window(low_a)
-    wb, off_b = _strongest_window(low_b_full)
+    if joint_window:
+        n_shared = min(len(low_a), len(low_b_full))
+        win_n = int(8.0 * sr)
+        if n_shared > int(12.0 * sr) and win_n < n_shared:
+            step_n = int(1.0 * sr)
+            best_s, best_joint = 0, -1.0
+            for s0 in range(0, n_shared - win_n + 1, step_n):
+                ea = float(np.sqrt(np.mean(low_a[s0 : s0 + win_n] ** 2)))
+                eb = float(np.sqrt(np.mean(low_b_full[s0 : s0 + win_n] ** 2)))
+                joint = min(ea, eb)
+                if joint > best_joint:
+                    best_joint, best_s = joint, s0
+            wa = low_a[best_s : best_s + win_n]
+            wb = low_b_full[best_s : best_s + win_n]
+            off_a = off_b = best_s
+        else:
+            wa, wb = low_a[:n_shared], low_b_full[:n_shared]
+            off_a = off_b = 0
+    else:
+        wa, off_a = _strongest_window(low_a)
+        wb, off_b = _strongest_window(low_b_full)
     if float(np.sqrt(np.mean(wa**2))) < 0.012 or float(np.sqrt(np.mean(wb**2))) < 0.012:
         return None
 
@@ -413,7 +435,7 @@ def _phase_align_shift_samples(
         return 0
     low_b = _lowpass_kick(ov_b_mono, min_rms=0.03)
     if low_b is not None:
-        folded = _beat_folded_kick_phase_shift(low_a, low_b, sr, bpm, hop)
+        folded = _beat_folded_kick_phase_shift(low_a, low_b, sr, bpm, hop, joint_window=True)
         if folded is not None:
             return folded
     elif full_b_mono is not None and len(full_b_mono) > len(ov_b_mono):
